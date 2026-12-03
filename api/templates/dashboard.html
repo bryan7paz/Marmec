@@ -480,13 +480,18 @@
                     <th>Provedor</th>
                     <th>Modelo</th>
                     <th>Status</th>
+                    <th>Última chamada</th>
                     <th>Ação</th>
                   </tr>
                 </thead>
                 <tbody id="providersBody">
-                  <tr><td colspan="4" class="text-center text-muted py-3">Carregando...</td></tr>
+                  <tr><td colspan="5" class="text-center text-muted py-3">Carregando...</td></tr>
                 </tbody>
               </table>
+            </div>
+            <div class="mt-3">
+              <h6 class="small text-muted text-uppercase">Histórico de fallback</h6>
+              <div id="fallbackHistory" class="small text-muted">—</div>
             </div>
           </div>
         </div>
@@ -1137,11 +1142,27 @@ function loadProviders() {
       `<strong>${esc(active.name)}</strong><br><small class="text-muted">${esc(active.model)}</small>` :
       '<span class="text-warning">Nenhum ativo</div>';
 
-    tbody.innerHTML = list.map(p => `
+    tbody.innerHTML = list.map(p => {
+      const last = p.last_call;
+      let lastCell = '<span class="text-muted small">—</span>';
+      if (last) {
+        const when = last.timestamp ? last.timestamp.slice(11, 19) : '';
+        if (last.ok) {
+          lastCell = `<span class="badge bg-success">OK</span>
+            <small class="text-muted ms-1">${last.duration_ms} ms · ${last.attempts} tent.${when ? ' · ' + when : ''}</small>`;
+        } else {
+          const errShort = esc((last.error || 'erro').slice(0, 90));
+          lastCell = `<span class="badge bg-danger">Falhou</span>
+            <small class="text-muted ms-1">${last.duration_ms} ms</small>
+            <div class="small text-danger text-truncate" title="${esc(last.error || '')}" style="max-width:220px">${errShort}</div>`;
+        }
+      }
+      return `
       <tr style="${p.active ? 'background:#e7f5ff' : ''}">
         <td>
           <strong>${esc(p.name)}</strong>
           ${p.active ? '<span class="badge bg-primary ms-1">ATIVO</span>' : ''}
+          ${!p.enabled ? '<span class="badge bg-secondary ms-1">desabilitado</span>' : ''}
         </td>
         <td><code class="small">${esc(p.model || '—')}</code></td>
         <td>
@@ -1149,15 +1170,53 @@ function loadProviders() {
             `<span class="badge bg-success"><i class="bi bi-check-circle"></i> Configurado</span>` :
             `<span class="badge bg-secondary"><i class="bi bi-exclamation-circle"></i> Sem chave</span>`}
         </td>
+        <td>${lastCell}</td>
         <td>
+          ${p.configured ? `<button class="btn btn-sm btn-outline-secondary me-1" onclick="testProvider('${esc(p.id)}', this)">
+              <i class="bi bi-plug"></i> Testar</button>` : ''}
           ${p.active ? '<span class="text-muted small">Usando</span>' :
             p.configured ? `<button class="btn btn-sm btn-outline-primary" onclick="activateProvider('${esc(p.id)}')">
               <i class="bi bi-check2"></i> Ativar</button>` :
             '<span class="text-muted small">—</span>'}
         </td>
       </tr>
-    `).join('');
+    `;
+    }).join('');
   });
+  loadFallbackHistory();
+}
+
+function testProvider(id, btn) {
+  const old = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerHTML = '<span class="spinner-border spinner-border-sm"></span>';
+  fetch(`/pipeline/providers/${id}/test`, { method: 'POST' })
+    .then(r => r.json()).then(d => {
+      if (d.ok) {
+        toast(`${id}: OK em ${d.duration_ms} ms`, 'success');
+      } else {
+        toast(`${id}: ${d.error || 'falhou'}${d.error_type ? ' (' + d.error_type + ')' : ''}`, 'danger');
+      }
+      loadProviders();
+    })
+    .catch(() => { toast('Erro ao testar provedor', 'danger'); btn.disabled = false; btn.innerHTML = old; });
+}
+
+function loadFallbackHistory() {
+  fetch('/pipeline/llm/stats?limit=20').then(r => r.json()).then(d => {
+    const el = document.getElementById('fallbackHistory');
+    if (!el) return;
+    const hist = d.fallback_history || [];
+    if (!hist.length) {
+      el.textContent = 'Nenhum fallback registrado — o provedor ativo respondeu todas as chamadas.';
+      return;
+    }
+    el.innerHTML = hist.slice(0, 5).map(e => {
+      const when = (e.timestamp || '').slice(11, 19);
+      const color = e.ok ? 'text-success' : 'text-danger';
+      return `<div class="${color}">${when} — ${esc(e.provider)}/${esc(e.model || '')}: ${e.ok ? 'sucesso via fallback' : 'falhou'} (${e.duration_ms} ms)</div>`;
+    }).join('');
+  }).catch(() => {});
 }
 
 function activateProvider(id) {

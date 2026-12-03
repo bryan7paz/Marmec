@@ -144,19 +144,21 @@ class TestNormalizer:
     def test_normalize_valid(self):
         from processor.normalizer import normalize
 
-        result = normalize(SAMPLE_LLM_RESPONSE)
+        result, issues = normalize(SAMPLE_LLM_RESPONSE)
         assert result.assunto == "SEG"
         assert result.aplicacao == "D"
         assert result.status == "R"
+        assert issues == []
 
     def test_normalize_np_preserves_action(self):
         from processor.normalizer import normalize
 
         data = {**SAMPLE_LLM_RESPONSE, "aplicacao": "NP"}
-        result = normalize(data)
+        result, issues = normalize(data)
         assert result.aplicacao == "NP"
         # NP preserves the action (it's up to the validator to decide)
         assert result.acao_sugerida is not None
+        assert issues == []
 
 
 # ── 5. Prompt builder ───────────────────────────────────────────────

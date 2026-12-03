@@ -345,39 +345,26 @@ def list_providers():
     return _list()
 
 
+@router.get("/llm/stats")
+def llm_stats(limit: int = 50):
+    """Telemetria do LLM Router (fase 6/8): chamadas recentes, agregados e
+    histórico de fallback — sem exposer chaves nem conteúdo dos documentos."""
+    from core.llm_providers import llm_stats as _stats
+
+    return _stats(limit=limit)
+
+
 @router.post("/providers/{provider_id}/test")
 def test_provider(provider_id: str):
-    """Test connection to a specific LLM provider (opção 3 - health check)."""
-    from core.llm_providers import PROVIDERS, _load_config, generate_structured
+    """Testa EXCLUSIVAMENTE o provedor pedido (sem fallback — fase 3).
+
+    Retorna ok, modelo, duração e erro classificado (auth/modelo/indisponível).
+    """
+    from core.llm_providers import PROVIDERS, test_provider_single
 
     if provider_id not in PROVIDERS:
         return {"ok": False, "error": f"Provedor '{provider_id}' não existe"}
-
-    cfg = _load_config()
-    providers_cfg = cfg.get("providers", {})
-    p_cfg = providers_cfg.get(provider_id, {})
-    pinfo = PROVIDERS[provider_id]
-
-    model = p_cfg.get("model", "")
-    # also check env var and secrets.env via _get_env
-    from core.llm_providers import _get_env
-
-    api_key = _get_env(pinfo["env_key"], p_cfg.get("api_key", ""))
-    base_url = p_cfg.get("endpoint") or p_cfg.get("base_url") or pinfo.get("base_url", "")
-
-    if not api_key:
-        return {"ok": False, "error": f"API key não configurada para {provider_id}"}
-    if not model:
-        return {"ok": False, "error": f"Modelo não configurado para {provider_id}"}
-
-    try:
-        generate_structured(
-            system_prompt='Responda apenas com JSON válido: {"ok": true}',
-            user_prompt="teste de conexão",
-        )
-        return {"ok": True, "provider": provider_id, "model": model, "endpoint": base_url}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)[:200], "provider": provider_id, "model": model}
+    return test_provider_single(provider_id)
 
 
 @router.post("/providers/{provider_id}/activate")
@@ -386,11 +373,12 @@ def activate_provider(
     endpoint: str | None = None,
     model: str | None = None,
     enabled: bool | None = None,
+    fallback_chain: list[str] | None = None,
 ):
     """Set a provider as active in config/llm.yaml.
 
-    Allows updating endpoint, model and enabled state for dynamic
-    OpenAI-compatible providers (opção 2).
+    Allows updating endpoint, model, enabled state and (opcionalmente) a
+    cadeia de fallback para provedores dinâmicos OpenAI-compatíveis (opção 2).
     """
     import yaml
     from core.llm_providers import CONFIG_PATH, PROVIDERS
@@ -402,6 +390,13 @@ def activate_provider(
     if CONFIG_PATH.exists():
         with open(CONFIG_PATH, encoding="utf-8") as f:
             cfg = yaml.safe_load(f) or {}
+
+    if fallback_chain is not None:
+        valid = set(PROVIDERS)
+        bad = [p for p in fallback_chain if p not in valid]
+        if bad:
+            return {"ok": False, "error": f"Provedores inválidos na cadeia: {', '.join(bad)}"}
+        cfg["fallback_chain"] = fallback_chain
 
     providers_cfg = cfg.setdefault("providers", {})
     p_cfg = providers_cfg.setdefault(provider_id, {})
@@ -423,6 +418,7 @@ def activate_provider(
         "endpoint": p_cfg.get("endpoint"),
         "model": p_cfg.get("model"),
         "enabled": p_cfg.get("enabled"),
+        "fallback_chain": cfg.get("fallback_chain"),
     }
 
 

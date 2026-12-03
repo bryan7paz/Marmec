@@ -21,7 +21,7 @@ class TestProcessRecord:
         analysis = MagicMock()
         analysis.norma = "MSC.1"
         analysis.model_dump.return_value = {"norma": "MSC.1"}
-        mock_normalize.return_value = analysis
+        mock_normalize.return_value = (analysis, [])
 
         record = {"url": "http://example.com/doc.pdf", "local_path": "/tmp/doc.pdf"}
         process_record(record)
@@ -30,6 +30,63 @@ class TestProcessRecord:
         mock_build.assert_called_once_with(LONG_TEXT)
         mock_generate.assert_called_once_with("system", "user")
         mock_normalize.assert_called_once()
+
+    @patch("processor.pipeline.extract_from_file")
+    @patch("processor.pipeline.build_prompt")
+    @patch("processor.pipeline.generate_structured")
+    @patch("processor.pipeline.normalize")
+    def test_repair_call_on_invalid_fields(
+        self, mock_normalize, mock_generate, mock_build, mock_extract
+    ):
+        """Fase 5: campo inválido dispara repair call; resultado recuperado persiste."""
+        from processor.normalizer import ValidationIssue
+
+        mock_extract.return_value = LONG_TEXT
+        mock_build.return_value = ("system", "user")
+        bad = MagicMock()
+        bad.norma = "MSC.1"
+        bad.model_dump.return_value = {"norma": "MSC.1", "status": None}
+        good = MagicMock()
+        good.norma = "MSC.1"
+        good.model_dump.return_value = {"norma": "MSC.1", "status": "R"}
+        mock_generate.side_effect = [{"status": "ZZZ"}, {"status": "R"}]
+        mock_normalize.side_effect = [
+            (bad, [ValidationIssue("status", "ZZZ", "valor fora de ['N', 'R']")]),
+            (good, []),
+        ]
+
+        record = {"url": "http://example.com/doc.pdf", "local_path": "/tmp/doc.pdf"}
+        result = process_record(record)
+
+        assert mock_generate.call_count == 2  # 1ª chamada + 1 repair
+        assert "validation_issues" not in result
+
+    @patch("processor.pipeline.extract_from_file")
+    @patch("processor.pipeline.build_prompt")
+    @patch("processor.pipeline.generate_structured")
+    @patch("processor.pipeline.normalize")
+    def test_unrecoverable_issues_annotated(
+        self, mock_normalize, mock_generate, mock_build, mock_extract
+    ):
+        """Fase 5: issues irrecuperáveis vão para raw_json (revisão humana)."""
+        from processor.normalizer import ValidationIssue
+
+        mock_extract.return_value = LONG_TEXT
+        mock_build.return_value = ("system", "user")
+        mock_generate.return_value = {"norma": "MSC.1", "status": "ZZZ"}
+        analysis = MagicMock()
+        analysis.norma = "MSC.1"
+        analysis.model_dump.return_value = {"norma": "MSC.1", "status": None}
+        mock_normalize.return_value = (
+            analysis,
+            [ValidationIssue("status", "ZZZ", "valor fora de ['N', 'R']")],
+        )
+
+        record = {"url": "http://example.com/doc.pdf", "local_path": "/tmp/doc.pdf"}
+        result = process_record(record)
+        assert result["validation_issues"] == [
+            {"field": "status", "received": "ZZZ", "reason": "valor fora de ['N', 'R']"}
+        ]
 
     @patch("processor.pipeline.extract_from_file", side_effect=Exception("error"))
     def test_extract_error(self, mock_extract):
@@ -69,7 +126,7 @@ class TestProcessRecord:
         mock_generate.return_value = {}
         analysis = MagicMock()
         analysis.norma = ""
-        mock_normalize.return_value = analysis
+        mock_normalize.return_value = (analysis, [])
 
         record = {"url": "http://example.com/x", "local_path": "/tmp/x"}
         try:

@@ -265,7 +265,26 @@ playwright install-deps
 ```
 
 ### LLM quota excedida
-O sistema faz fallback automático para o próximo provedor. Verifique `config/llm.yaml`.
+O LLM Router trata 429 como erro recuperável: retry com backoff exponencial
+(`max_retries` e `backoff_base` em `config/llm.yaml`) e, esgotadas as
+tentativas, fallback para o próximo provedor da `fallback_chain`. Se a
+ cadeia inteira estiver sem cota, o item **permanece na fila** e é
+reprocessado depois.
+
+### Diagnóstico de problemas de LLM
+1. **Provedores IA** no dashboard: coluna "Última chamada" mostra o resultado,
+   a duração e o erro do provedor; botão **Testar** faz conexão individual
+   (sem fallback — testa exatamente o provedor escolhido).
+2. `GET /pipeline/llm/stats`: chamadas recentes, agregados e histórico de
+   fallback (também em `data/logs/llm_calls.jsonl`).
+3. Códigos de erro comuns:
+   - `ProviderAuthError` → chave inválida/sem permissão (401/403)
+   - `ProviderNotFoundError` → modelo inexistente ou endpoint errado (404)
+   - `ProviderRateLimitError` → cota/limite atingido (429)
+   - `ProviderUnavailableError` → serviço fora do ar (5xx) ou rede
+   - `ProviderTimeoutError` → timeout (ajuste `timeout_seconds`)
+4. Campos inválidos que a IA não conseguiu corrigir ficam anotados em
+   `validation_issues` (no JSON bruto do registro) para revisão humana.
 
 ### IMODOCS login falha
 1. Verifique credenciais em `config/secrets.env`

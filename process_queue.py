@@ -15,6 +15,7 @@ from pathlib import Path
 from api import models, persistence
 from api.database import Base, SessionLocal, engine
 from core.config import logger
+from core.llm.errors import LLMError
 from processor import pipeline
 from sqlalchemy import select
 
@@ -69,30 +70,24 @@ def process_queue(
             logger.warning("Descartando %s: %s", record.get("title"), exc)
             processed_hashes.append(sha)
             continue
-        except Exception as exc:
-            # Erro transitório (LLM/cota/IO): mantém na fila para retry.
-            # Se o erro indicar que NENHUM provedor LLM está disponível
-            # (ex.: todos desabilitados ou fora do ar), descarta o item
-            # para não travar a fila para sempre (opção 4).
-            msg = str(exc).lower()
-            provedor_indisponível = (
-                "não foi possível importar google.genai" in msg
-                or "nenhum provedor llm disponível" in msg
-                or "all providers failed" in msg
-                or "503" in msg
-                or "404" in msg
-                or "unavailable" in msg
-                or "not found" in msg
+        except LLMError as exc:
+            # Erro tipado do LLM Router (fase 4): decisão por classe.
+            #   - Config/auth (fatal): sem retry que resolva — mantém na fila
+            #     para o usuário corrigir config e reprocessar.
+            #   - Indisponibilidade esgotada (recoverable=False na prática):
+            #     mantém na fila também — o pipeline inteiro falhou, não o doc.
+            # Em ambos os casos NÃO descartamos o documento: a fila preserva
+            # o trabalho e o item é reprocessado quando o LLM voltar.
+            logger.warning(
+                "LLM %s ao processar %s — item mantido na fila: %s",
+                type(exc).__name__,
+                record.get("title"),
+                str(exc)[:200],
             )
-            if provedor_indisponível:
-                logger.warning(
-                    "Descartando %s (provedor LLM indisponível): %s",
-                    record.get("title"),
-                    exc,
-                )
-                processed_hashes.append(sha)
-            else:
-                logger.warning("Erro processando %s: %s", record.get("title"), exc)
+            continue
+        except Exception as exc:
+            # Erro inesperado (IO/bug): mantém na fila para investigação.
+            logger.warning("Erro processando %s: %s", record.get("title"), exc)
             continue
 
         row = persistence.build_row(raw)
