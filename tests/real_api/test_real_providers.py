@@ -13,6 +13,7 @@ executados pela suíte padrão (`pytest tests` sem -m real_api).
 from __future__ import annotations
 
 import os
+import time
 
 import pytest
 from core.config import load_env
@@ -35,11 +36,29 @@ requires_nvidia = pytest.mark.skipif(
     not _has_credential("NVIDIA_API_KEY"), reason="NVIDIA_API_KEY não configurada"
 )
 
+# Erros transitórios do provedor (o gateway já repete em produção)
+_TRANSIENT_MARKERS = ("503", "504", "503 UNAVAILABLE", "high demand", "temporarily")
+
+
+def _provider_with_retry(provider: str, attempts: int = 3) -> dict:
+    """Chama o provedor real, repetindo apenas falhas transitórias."""
+    result: dict = {}
+    for attempt in range(1, attempts + 1):
+        result = _test_provider_single(provider)
+        if result.get("ok"):
+            return result
+        error = str(result.get("error", ""))
+        if not any(marker in error for marker in _TRANSIENT_MARKERS):
+            return result
+        if attempt < attempts:
+            time.sleep(3 * attempt)
+    return result
+
 
 @requires_google
 def test_gemini_real_connection():
     """Conexão individual com Gemini — sem fallback (fase 3)."""
-    result = _test_provider_single("gemini")
+    result = _provider_with_retry("gemini")
     assert result["ok"] is True, f"Gemini falhou: {result.get('error')}"
     assert result["duration_ms"] > 0
     assert result["model"]
@@ -48,7 +67,7 @@ def test_gemini_real_connection():
 @requires_nvidia
 def test_nvidia_real_connection():
     """Conexão individual com NVIDIA NIM — sem fallback (fase 3)."""
-    result = _test_provider_single("nvidia")
+    result = _provider_with_retry("nvidia")
     assert result["ok"] is True, f"NVIDIA falhou: {result.get('error')}"
     assert result["duration_ms"] > 0
     assert result["model"]

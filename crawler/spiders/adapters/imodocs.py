@@ -11,6 +11,14 @@ from core.config import load_env, logger
 
 from crawler.spiders.base import BaseSpider, Item
 
+_CAPTCHA_MARKERS = ("cf-turnstile-response", "cf-chl-widget", "turnstile-container")
+
+
+def _is_captcha_page(html: str) -> bool:
+    """``True`` quando a página exibe o desafio Cloudflare Turnstile."""
+    lower = (html or "").lower()
+    return any(marker in lower for marker in _CAPTCHA_MARKERS)
+
 
 def _selector_candidates(configured: str | None, defaults: list[str]) -> list[str]:
     """Seletores na ordem: o configurado em ``source["auth"]`` (se houver) + padrões."""
@@ -49,7 +57,13 @@ class ImodocsAdapter(BaseSpider):
         async with get_browser() as page:
             # Login
             logger.info("Fazendo login no IMODOCS...")
-            await page.goto(login_url, wait_until="domcontentloaded", timeout=120000)
+            response = await page.goto(login_url, wait_until="domcontentloaded", timeout=120000)
+            status = response.status if response is not None else None
+            if status is not None and status >= 400:
+                raise RuntimeError(
+                    f"IMODOCS indisponível: HTTP {status} em {page.url} — "
+                    "o portal do IMO está fora do ar ou bloqueou o acesso"
+                )
 
             try:
                 # Wait for username field to be visible with multiple selector attempts
@@ -78,9 +92,8 @@ class ImodocsAdapter(BaseSpider):
                 if not username_filled:
                     # Debug: dump page content to understand what's happening
                     html = await page.content()
-                    logger.warning(
-                        f"Username não encontrado. Page title: {await page.title()}. URL: {page.url}"
-                    )
+                    title = await page.title()
+                    logger.warning(f"Username não encontrado. Page title: {title}. URL: {page.url}")
                     # Save debug HTML for inspection
                     with tempfile.NamedTemporaryFile(
                         mode="w", suffix=".html", delete=False, encoding="utf-8"
@@ -88,7 +101,9 @@ class ImodocsAdapter(BaseSpider):
                         f.write(html)
                         logger.warning(f"Debug HTML salvo em: {f.name}")
                     raise RuntimeError(
-                        "Campo de username não encontrado no IMODOCS. Verifique seletores."
+                        "Campo de username não encontrado no IMODOCS "
+                        f"(título: {title!r}, URL: {page.url}). "
+                        "O layout do portal mudou — ajuste auth.username_selector."
                     )
 
                 # Click "Next" button to proceed to password step
@@ -209,16 +224,24 @@ class ImodocsAdapter(BaseSpider):
                 if not password_filled:
                     # Debug: dump page content
                     html = await page.content()
-                    logger.warning(
-                        f"Password não encontrado. Page title: {await page.title()}. URL: {page.url}"
-                    )
+                    title = await page.title()
+                    logger.warning(f"Password não encontrado. Page title: {title}. URL: {page.url}")
                     with tempfile.NamedTemporaryFile(
                         mode="w", suffix=".html", delete=False, encoding="utf-8"
                     ) as f:
                         f.write(html)
                         logger.warning(f"Debug HTML salvo em: {f.name}")
+                    if _is_captcha_page(html):
+                        raise RuntimeError(
+                            "Login IMODOCS exige CAPTCHA (Cloudflare Turnstile): o "
+                            "portal barra a automação antes do passo da senha. "
+                            "Autentique manualmente no navegador e reutilize a "
+                            "sessão (cookies) para coletar."
+                        )
                     raise RuntimeError(
-                        "Campo de senha não encontrado no IMODOCS. Verifique seletores."
+                        "Campo de senha não encontrado no IMODOCS "
+                        f"(título: {title!r}, URL: {page.url}). "
+                        "O layout do portal mudou — ajuste auth.password_selector."
                     )
 
                 # Submit button

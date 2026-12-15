@@ -52,6 +52,32 @@ class HtmlListSpider(BaseSpider):
         "fechar menu",
     ]
 
+    # Rótulos de ação que não identificam o documento (o nome está na linha)
+    GENERIC_LABELS = {
+        "download",
+        "download file",
+        "download pdf",
+        "download document",
+        "baixar",
+        "baixar pdf",
+        "baixar arquivo",
+        "arquivo",
+        "file",
+        "pdf",
+        "clique",
+        "clique aqui",
+        "click",
+        "click here",
+        "here",
+        "link",
+        "acesse",
+        "acessar",
+        "ver",
+        "visualizar",
+        "abrir",
+        "open",
+    }
+
     # ── Datas (nome do mês -> número, PT + EN, completo e abreviado) ──
     _MONTH_ALIASES = [
         ("jan", "janeiro", "january"),
@@ -75,7 +101,14 @@ class HtmlListSpider(BaseSpider):
         from core.browser import get_browser
 
         async with get_browser() as page:
-            await page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
+            response = await page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
+            status = response.status if response is not None else None
+            if status is not None and status >= 400:
+                hint = " (possível bloqueio anti-bot/Cloudflare)" if status in (403, 429) else ""
+                raise RuntimeError(
+                    f"HTTP {status} ao abrir {self.url}{hint} — "
+                    "URL inválida, página removida ou acesso negado"
+                )
             html = await page.content()
 
         return self._extract_links(html)
@@ -127,13 +160,44 @@ class HtmlListSpider(BaseSpider):
             stats["kept"] += 1
             items.append(
                 Item(
-                    title=text,
+                    title=self._anchor_title(a, text),
                     url=full_url,
                     published_date=self._extract_date(a, text, full_url),
                     source_id=self.source_id,
                 )
             )
         return items, stats
+
+    # ── Título do item ──────────────────────────────────────────────
+
+    @classmethod
+    def _is_generic_label(cls, text: str) -> bool:
+        """``True`` para rótulos de ação (``DOWNLOAD FILE``, ``Baixar``)."""
+        cleaned = re.sub(r"[^\wÀ-ÿ ]+", " ", text or "").lower()
+        return " ".join(cleaned.split()) in cls.GENERIC_LABELS
+
+    def _anchor_title(self, anchor, text: str) -> str:
+        """Nome do documento, usando a linha quando o link é ``Baixar``.
+
+        Portais de tabela (ex.: IACS) põem o nome na primeira célula e o link
+        só com "download file"; nesse caso o título vem do contexto da linha,
+        sem o rótulo do link.
+        """
+        if not self._is_generic_label(text):
+            return text
+
+        parent = anchor.find_parent(["tr", "li", "article", "div"])
+        if parent is None:
+            return text
+        ctx = " ".join(parent.get_text(" ", strip=True).split())
+        if not ctx or len(ctx) > 500:  # contexto grande = página inteira
+            return text
+
+        label = " ".join((text or "").split())
+        if label and label in ctx:
+            ctx = ctx.replace(label, " ", 1)
+        title = " ".join(ctx.split()).strip(" .-\u2013\u2014|\u00b7")
+        return title if len(title) >= 6 else text
 
     # ── Date extraction ─────────────────────────────────────────────
 

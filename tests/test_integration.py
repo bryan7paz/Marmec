@@ -88,6 +88,56 @@ class TestImodocsSelectorCandidates:
         ]
 
 
+class TestImodocsLoginStatus:
+    """Portal fora do ar não pode virar "campo de username não encontrado"."""
+
+    class _Response:
+        def __init__(self, status: int) -> None:
+            self.status = status
+
+    class _Page:
+        def __init__(self, status: int) -> None:
+            self._status = status
+            self.url = "https://webaccounts.imo.org/Login.aspx?App=IMODOCS"
+
+        async def goto(self, *args, **kwargs):
+            return TestImodocsLoginStatus._Response(self._status)
+
+    class _Browser:
+        def __init__(self, page) -> None:
+            self._page = page
+
+        async def __aenter__(self):
+            return self._page
+
+        async def __aexit__(self, *exc):
+            return False
+
+    def _run(self, monkeypatch, page):
+        import asyncio
+
+        import core.browser
+        import crawler.spiders.adapters.imodocs as imodocs
+
+        monkeypatch.setattr(
+            core.browser, "get_browser", lambda: TestImodocsLoginStatus._Browser(page)
+        )
+        monkeypatch.setattr(
+            imodocs,
+            "load_env",
+            lambda: {"IMODOCS_USER": "u", "IMODOCS_PASSWORD": "p"},
+        )
+        return asyncio.run(
+            imodocs.ImodocsAdapter({"id": "imodocs", "url": "https://docs.imo.org"}).fetch_items()
+        )
+
+    def test_http_502_reports_portal_offline(self, monkeypatch):
+        import pytest
+
+        with pytest.raises(RuntimeError, match="HTTP 502"):
+            self._run(monkeypatch, self._Page(502))
+
+
 # ── 2. Storage ──────────────────────────────────────────────────────
 
 
@@ -256,3 +306,73 @@ class TestConfig:
             cfg = yaml.safe_load(f)
         assert "active" in cfg
         assert "providers" in cfg
+
+
+class TestImodocsCaptcha:
+    """Turnstile barra o login: mensagem precisa ser acionavel, nao "seletor"."""
+
+    class _Page:
+        url = "https://webaccounts.imo.org/Login.aspx?App=IMODOCS"
+        html = (
+            '<div id="turnstile-container">'
+            '<input type="hidden" name="cf-turnstile-response" id="cf-chl-widget-abc_response">'
+            "</div>"
+        )
+
+        async def goto(self, *args, **kwargs):
+            return TestImodocsLoginStatus._Response(200)
+
+        async def wait_for_selector(self, *args, **kwargs):
+            return None
+
+        async def fill(self, selector, value, timeout=None):
+            if "Username" not in selector:
+                raise RuntimeError("campo inexistente")
+
+        async def click(self, *args, **kwargs):
+            return None
+
+        async def wait_for_load_state(self, *args, **kwargs):
+            return None
+
+        async def query_selector_all(self, *args, **kwargs):
+            return []
+
+        async def content(self):
+            return self.html
+
+        async def title(self):
+            return "IMO Web Accounts"
+
+    def test_marker_detection(self):
+        from crawler.spiders.adapters.imodocs import _is_captcha_page
+
+        assert _is_captcha_page('<input name="cf-turnstile-response">')
+        assert _is_captcha_page('<div id="cf-chl-widget-x_response">')
+        assert not _is_captcha_page("<html><body>login normal</body></html>")
+        assert not _is_captcha_page("")
+
+    def test_password_step_reports_captcha(self, monkeypatch):
+        import asyncio
+
+        import core.browser
+        import crawler.spiders.adapters.imodocs as imodocs
+        import pytest
+
+        monkeypatch.setattr(
+            core.browser,
+            "get_browser",
+            lambda: TestImodocsLoginStatus._Browser(TestImodocsCaptcha._Page()),
+        )
+        monkeypatch.setattr(
+            imodocs,
+            "load_env",
+            lambda: {"IMODOCS_USER": "u", "IMODOCS_PASSWORD": "p"},
+        )
+
+        with pytest.raises(RuntimeError, match="CAPTCHA"):
+            asyncio.run(
+                imodocs.ImodocsAdapter(
+                    {"id": "imodocs", "url": "https://docs.imo.org"}
+                ).fetch_items()
+            )

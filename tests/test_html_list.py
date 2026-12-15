@@ -135,3 +135,90 @@ class TestHtmlListSpider:
     def test_invalid_date_returns_none(self):
         html = '<a href="/n.pdf">Circular 32/13/2024</a>'
         assert self._dates(html) == [None]
+
+    # ── Título quando o link é só "Download" ───────────────────────
+
+    def test_generic_anchor_title_from_row(self):
+        spider = self._make_spider()
+        html = """
+        <table><tr>
+          <td>UR S1 Rev.1 Structural Strength</td>
+          <td>19 Oct 2026</td>
+          <td><a href="/media/s1.pdf">DOWNLOAD FILE .</a></td>
+        </tr></table>
+        """
+        items = self._items(spider, html)
+        assert len(items) == 1
+        assert items[0].title.startswith("UR S1 Rev.1 Structural Strength")
+        assert "DOWNLOAD FILE" not in items[0].title
+        assert items[0].published_date == "2026-10-19"
+
+    def test_generic_anchor_without_context_keeps_text(self):
+        spider = self._make_spider()
+        items = self._items(spider, '<div><a href="/x.pdf">Baixar</a></div>')
+        assert [i.title for i in items] == ["Baixar"]
+
+    def test_descriptive_anchor_title_untouched(self):
+        spider = self._make_spider()
+        html = """
+        <tr><td><a href="/n.pdf">Norma 12 - Inspeção</a></td><td>01/11/2026</td></tr>
+        """
+        items = self._items(spider, html)
+        assert items[0].title == "Norma 12 - Inspeção"
+
+    # ── HTTP de erro nao pode virar "0 documentos" ─────────────────
+
+    class _FakeResponse:
+        def __init__(self, status: int) -> None:
+            self.status = status
+
+    class _FakePage:
+        def __init__(self, status: int, html: str = "") -> None:
+            self._status = status
+            self._html = html
+
+        async def goto(self, *args, **kwargs):
+            return TestHtmlListSpider._FakeResponse(self._status)
+
+        async def content(self) -> str:
+            return self._html
+
+    class _FakeBrowser:
+        def __init__(self, page) -> None:
+            self._page = page
+
+        async def __aenter__(self):
+            return self._page
+
+        async def __aexit__(self, *exc):
+            return False
+
+    def _run_fetch(self, monkeypatch, page):
+        import asyncio
+
+        import core.browser
+
+        monkeypatch.setattr(
+            core.browser, "get_browser", lambda: TestHtmlListSpider._FakeBrowser(page)
+        )
+        return asyncio.run(self._make_spider().fetch_items())
+
+    def test_http_404_raises_instead_of_zero_items(self, monkeypatch):
+        import pytest
+
+        page = self._FakePage(404, "<html><body><a href='/x.pdf'>x</a></body></html>")
+        with pytest.raises(RuntimeError, match="HTTP 404"):
+            self._run_fetch(monkeypatch, page)
+
+    def test_http_403_mentions_anti_bot(self, monkeypatch):
+        import pytest
+
+        page = self._FakePage(403, "<html><body>Just a moment...</body></html>")
+        with pytest.raises(RuntimeError, match="anti-bot"):
+            self._run_fetch(monkeypatch, page)
+
+    def test_http_200_still_extracts(self, monkeypatch):
+        page = self._FakePage(200, '<a href="/norma.pdf">Norma 001</a>')
+        items, stats = self._run_fetch(monkeypatch, page)
+        assert [i.title for i in items] == ["Norma 001"]
+        assert stats["kept"] == 1
