@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from core.config import logger
+from core.net_guard import UnsafeURLError, validate_public_url
 from core.pipeline_state import pipeline_state
 from fastapi import APIRouter
 from fastapi.responses import StreamingResponse
@@ -40,6 +41,10 @@ def _validate(body: AnalyzeRequest) -> str | None:
         return "Período inválido — use o formato AAAA-MM-DD"
     if df and dt and df > dt:
         return "Período inválido: data inicial é posterior à final"
+    try:
+        validate_public_url(body.url.strip())
+    except UnsafeURLError as exc:
+        return f"URL bloqueada por segurança: {exc}"
     return None
 
 

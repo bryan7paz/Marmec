@@ -44,13 +44,37 @@ class TestNormalize:
         assert r.aplicacao is None
         assert issues == []
 
-    def test_np_preserves_action_for_human_review(self):
-        """Regra de negÃ³cio preservada: NP não limpa aÃ§ão no normalizer â€”
-        o validador humano decide (prompt jÃ¡ instrui o LLM a devolver null)."""
+    def test_np_clears_action(self):
+        """Regra dura do prompt: NP implica acao_sugerida = null."""
         raw = {"aplicacao": "NP", "assunto": "CON", "acao_sugerida": "Notificar equipe"}
         r, issues = normalize(raw)
         assert r.aplicacao == "NP"
-        assert r.acao_sugerida == "Notificar equipe"
+        assert r.acao_sugerida is None
+        assert issues == []
+
+    def test_np_lowercase_also_clears_action(self):
+        raw = {"aplicacao": "np", "assunto": "CON", "acao_sugerida": "Notificar equipe"}
+        r, issues = normalize(raw)
+        assert r.aplicacao == "NP"
+        assert r.acao_sugerida is None
+        assert issues == []
+
+    def test_list_field_becomes_text(self):
+        raw = {"norma": "X", "itens_modificados": ["Item 1", "Item 2"]}
+        r, issues = normalize(raw)
+        assert r.itens_modificados == "Item 1; Item 2"
+        assert issues == []
+
+    def test_list_of_scalars_becomes_text(self):
+        raw = {"norma": "X", "acao_sugerida": ["Revisar", 2024]}
+        r, issues = normalize(raw)
+        assert r.acao_sugerida == "Revisar; 2024"
+        assert issues == []
+
+    def test_list_with_none_skips_none(self):
+        raw = {"norma": "X", "itens_modificados": ["Item 1", None, " ", "Item 2"]}
+        r, issues = normalize(raw)
+        assert r.itens_modificados == "Item 1; Item 2"
         assert issues == []
 
 

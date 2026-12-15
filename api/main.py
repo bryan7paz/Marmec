@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from .database import Base, engine
-from .middleware import api_key_auth, rate_limiter
+from .middleware import RateLimitMiddleware, api_key_auth
 from .routes import dashboard, pipeline, qa, regs
 from .telemetry import TelemetryMiddleware
 
@@ -24,6 +24,25 @@ env = load_env()
 missing = validate_env(env)
 if missing:
     logger.warning("Variáveis de ambiente ausentes: %s", ", ".join(missing))
+
+
+def _cors_settings(env: dict[str, str]) -> dict:
+    """Origens permitidas via ``ALLOWED_ORIGINS`` (lista separada por vírgula).
+
+    Sem configuração, apenas o dashboard local. Use ``ALLOWED_ORIGINS=*``
+    só de forma consciente: com ``*`` não é possível enviar credenciais.
+    """
+    raw = (env.get("ALLOWED_ORIGINS") or "").strip()
+    origins = ["*"] if raw == "*" else [o.strip() for o in raw.split(",") if o.strip()]
+    if not origins:
+        origins = ["http://localhost:8000", "http://127.0.0.1:8000"]
+    return {
+        "allow_origins": origins,
+        "allow_credentials": origins != ["*"],
+        "allow_methods": ["*"],
+        "allow_headers": ["*"],
+    }
+
 
 # ── database ────────────────────────────────────────────────────────
 Base.metadata.create_all(bind=engine)
@@ -79,26 +98,15 @@ _static_dir = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=str(_static_dir)), name="static")
 
 app.add_middleware(TelemetryMiddleware)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Rate limit aplicado a todas as requisições HTTP (middleware, não rota).
+# Adicionado antes do CORS para que as respostas 429 também levem os headers CORS.
+app.add_middleware(RateLimitMiddleware)
+app.add_middleware(CORSMiddleware, **_cors_settings(env))
 
 app.include_router(regs.router, dependencies=[Depends(api_key_auth)])
 app.include_router(dashboard.router, dependencies=[Depends(api_key_auth)])
 app.include_router(pipeline.router, dependencies=[Depends(api_key_auth)])
 app.include_router(qa.router, dependencies=[Depends(api_key_auth)])
-
-# Apply rate limiter to all routes
-app.add_api_route(
-    "/__rate_check__",
-    rate_limiter,
-    methods=["GET"],
-    include_in_schema=False,
-)
 
 TEMPLATES = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
 

@@ -1,30 +1,20 @@
-# ── Configuração central do LLM Router ──────────────────────────────
-# active: provedor usado primeiro em toda chamada.
-# fallback_chain: ordem de fallback quando o ativo falha com erro
-#   recuperável (indisponibilidade/rate limit/timeout). Provedores
-#   desabilitados ou sem chave são pulados automaticamente.
-# max_retries: tentativas por provedor (backoff exponencial: base^(n-1)s).
-# timeout_seconds: timeout de rede por chamada (aplicado a cada provedor).
-# backoff_base: base do backoff exponencial (2.0 => 1s, 2s, 4s...).
-
 active: gemini
+backoff_base: 2.0
 fallback_chain:
-- gemini
 - nvidia
 - openai_compat
 max_retries: 3
-timeout_seconds: 120
-backoff_base: 2.0
 providers:
   gemini:
     enabled: true
-    model: gemini-3.5-flash
+    model: gemini-3.5-flash-lite
   nvidia:
-    enabled: false
+    enabled: true
     endpoint: https://integrate.api.nvidia.com/v1
-    model: nvidia/nemotron-3-super-120b-a12b
+    model: thinkingmachines/inkling-2-mini
   openai_compat:
     base_url: https://api.openai.com/v1
     enabled: false
     env_key: OPENAI_API_KEY
     model: gpt-3.5-turbo
+timeout_seconds: 120

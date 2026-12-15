@@ -16,7 +16,7 @@ import os
 
 import pytest
 from core.config import load_env
-from core.llm_providers import test_provider_single
+from core.llm_providers import test_provider_single as _test_provider_single
 
 pytestmark = [pytest.mark.real_api, pytest.mark.slow]
 
@@ -39,7 +39,7 @@ requires_nvidia = pytest.mark.skipif(
 @requires_google
 def test_gemini_real_connection():
     """Conexão individual com Gemini — sem fallback (fase 3)."""
-    result = test_provider_single("gemini")
+    result = _test_provider_single("gemini")
     assert result["ok"] is True, f"Gemini falhou: {result.get('error')}"
     assert result["duration_ms"] > 0
     assert result["model"]
@@ -48,7 +48,7 @@ def test_gemini_real_connection():
 @requires_nvidia
 def test_nvidia_real_connection():
     """Conexão individual com NVIDIA NIM — sem fallback (fase 3)."""
-    result = test_provider_single("nvidia")
+    result = _test_provider_single("nvidia")
     assert result["ok"] is True, f"NVIDIA falhou: {result.get('error')}"
     assert result["duration_ms"] > 0
     assert result["model"]

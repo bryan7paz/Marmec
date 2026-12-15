@@ -618,8 +618,47 @@
 <div class="toast-container" id="toastContainer"></div>
 
 <script>
+// ── API key (opcional — necessária quando API_KEY está configurada) ──
+(function () {
+  const url = new URL(window.location.href);
+  const fromUrl = url.searchParams.get('key');
+  if (fromUrl) {
+    localStorage.setItem('apiKey', fromUrl.trim());
+    url.searchParams.delete('key');
+    history.replaceState({}, '', url.toString());
+  }
+})();
+let _authPrompted = false;
+function _promptApiKey() {
+  if (_authPrompted) return;
+  _authPrompted = true;
+  const key = window.prompt('API key necessária (X-API-Key):');
+  if (key && key.trim()) {
+    localStorage.setItem('apiKey', key.trim());
+    location.reload();
+  } else {
+    _authPrompted = false;
+  }
+}
+const _nativeFetch = window.fetch.bind(window);
+window.fetch = function (input, init) {
+  const key = localStorage.getItem('apiKey');
+  const opts = Object.assign({}, init || {});
+  if (key) {
+    const headers = new Headers(opts.headers || {});
+    headers.set('X-API-Key', key);
+    opts.headers = headers;
+  }
+  return _nativeFetch(input, opts).then(resp => {
+    if (resp.status === 401 || resp.status === 403) _promptApiKey();
+    return resp;
+  });
+};
+
 // ── Helpers ────────────────────────────────────────────────────
-function esc(s) { return s ? document.createTextNode(s).textContent : '—'; }
+const _HTML_ESC = {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'};
+function escHtml(s) { return String(s ?? '').replace(/[&<>"']/g, c => _HTML_ESC[c]); }
+function esc(s) { return s ? escHtml(s) : '—'; }
 const ASSUNTO_LABELS = {SEG:'Segurança',INC:'Incêndio',COM:'Comunicação',NAV:'Navegação',
   CON:'Construção',TRI:'Tripulação',AMB:'Meio Ambiente',NAU:'Naufrágio',IMO:'Convenções IMO'};
 const ASSUNTO_COLORS = {SEG:'#339af0',INC:'#ff6b6b',COM:'#fcc419',NAV:'#51cf66',
@@ -759,6 +798,7 @@ function renderCharts(d) {
 // ── Documents Table ────────────────────────────────────────────
 let currentDocPage = 1;
 let searchTimer;
+let searchController;
 
 function debounceSearch() {
   clearTimeout(searchTimer);
@@ -785,11 +825,19 @@ function loadDocs(page) {
   if (dateTo) params.set('date_to', dateTo);
 
   window._hlq = q;  // remember query for highlight
-  fetch('/regs/?' + params).then(r => r.json()).then(d => {
+  // Cancela a busca anterior: uma resposta antiga não pode sobrescrever a nova.
+  if (searchController) searchController.abort();
+  searchController = new AbortController();
+  fetch('/regs/?' + params, { signal: searchController.signal }).then(r => {
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }).then(d => {
     renderDocs(d);
-  }).catch(() => {
+  }).catch(err => {
+    if (err.name === 'AbortError') return;
     document.getElementById('docsBody').innerHTML =
-      '<tr><td colspan="5" class="text-center text-danger py-3">Erro ao carregar</td></tr>';
+      '<tr><td colspan="5" class="text-center text-danger py-3">Erro ao carregar documentos (' +
+      escHtml(err.message) + ')</td></tr>';
   });
 }
 
@@ -810,8 +858,10 @@ const _ACC_CLASS = {
   A:'[AÀÁÂÃÄ]', E:'[EÈÉÊË]', I:'[IÌÍÎÏ]', O:'[OÒÓÔÕÖ]', U:'[UÙÚÛÜ]', C:'[CÇ]', N:'[NÑ]'
 };
 function hl(text, q) {
-  const t = esc(text || '');
-  if (!q || !q.trim() || !text) return t;
+  // Compara no texto cru e escapa cada trecho só na saída, para não
+  // quebrar entidades (&amp;, &lt;...) no meio do destaque.
+  if (!q || !q.trim() || !text) return esc(text);
+  const t = String(text);
   const trimmed = q.trim();
   const terms = /^".*"$/.test(trimmed)
     ? [trimmed.slice(1, -1).trim()]
@@ -830,7 +880,7 @@ function hl(text, q) {
       if (m.index === re.lastIndex) re.lastIndex++;
     }
   }
-  if (!ranges.length) return t;
+  if (!ranges.length) return escHtml(t);
   ranges.sort((a, b) => a[0] - b[0]);
   const merged = [];
   for (const r of ranges) {
@@ -842,10 +892,10 @@ function hl(text, q) {
   }
   let out = '', pos = 0;
   for (const [s, e] of merged) {
-    out += t.slice(pos, s) + '<mark>' + t.slice(s, e) + '</mark>';
+    out += escHtml(t.slice(pos, s)) + '<mark>' + escHtml(t.slice(s, e)) + '</mark>';
     pos = e;
   }
-  return out + t.slice(pos);
+  return out + escHtml(t.slice(pos));
 }
 
 function renderDocs(d) {

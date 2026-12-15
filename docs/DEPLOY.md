@@ -126,7 +126,26 @@ nano config/secrets.env
 ```env
 DATABASE_URL=postgresql+psycopg2://regulatory:sua_senha@localhost:5432/regulatory
 GOOGLE_API_KEY=sua_chave
+API_KEY=gere_uma_chave_longa_e_aleatoria
+ALLOWED_ORIGINS=https://regul.marmec.com.br
 ```
+
+> **Obrigatório atrás do Nginx:** sem `API_KEY`, apenas conexões locais
+> diretas são aceitas; requisições que chegam pelo proxy (com
+> `X-Forwarded-For`) são bloqueadas com 503. O dashboard pede a chave na
+> primeira chamada (ou aceite `https://regul.marmec.com.br/?key=SUA_CHAVE`,
+> que remove a chave da URL após guardá-la no navegador).
+>
+> A chave salva pela tela de configurações passa a valer na requisição
+> seguinte, sem reiniciar o serviço.
+>
+> Se houver CDN/balanceador na frente do Nginx, inclua as faixas em
+> `TRUSTED_PROXIES` (aceita IP, CIDR e nome). Sem isso, o rate limit usa o IP
+> do CDN e todos os clientes dividem a mesma cota.
+>
+> Se o PostgreSQL configurado em `DATABASE_URL` estiver fora do ar, a
+> aplicação **não inicia** (fail-fast). Para cair em SQLite local apenas em
+> desenvolvimento, defina `ALLOW_SQLITE_FALLBACK=true`.
 
 ### 4. Database
 
@@ -150,7 +169,7 @@ Type=simple
 User=regulatory
 WorkingDirectory=/opt/regulatory-pipeline
 Environment=PATH=/opt/regulatory-pipeline/.venv/bin
-ExecStart=/opt/regulatory-pipeline/.venv/bin/uvicorn api.main:app --host 0.0.0.0 --port 8000
+ExecStart=/opt/regulatory-pipeline/.venv/bin/uvicorn api.main:app --host 127.0.0.1 --port 8000
 Restart=always
 
 [Install]

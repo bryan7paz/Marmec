@@ -177,7 +177,7 @@ pipeline. Se nenhum estiver disponível, o sistema avisa em vez de travar.
 
 | Provedor | Onde conseguir a chave | Custo | Observação |
 |----------|----------------------|-------|------------|
-| **Google Gemini** | https://aistudio.google.com → **Get API Key** | Grátis (nível gratuito) | Modelos testados: `gemini-3.5-flash`, `gemini-3.8-flash` (verifique a disponibilidade atual no AI Studio) |
+| **Google Gemini** | https://aistudio.google.com → **Get API Key** | Grátis (nível gratuito) | Modelos validados neste projeto: `gemini-3.5-flash-lite` (recomendado — 100% no schema, ~2s/doc), `gemini-3.1-flash-lite` e `gemini-flash-lite-latest` (verifique a disponibilidade atual no AI Studio) |
 | **NVIDIA NIM** | https://build.nvidia.com → **API → Generate API Key** | Grátis (nível gratuito) | Chave começa com `nvapi-`; endpoint padrão `https://integrate.api.nvidia.com/v1` |
 | **Qualquer OpenAI-compatible** | Sua própria API (OpenAI, Groq, Together, etc.) | Varia | Use o campo **Endpoint** para qualquer URL compatível com OpenAI |
 
@@ -196,9 +196,8 @@ Ou pelo dashboard: **Configurações** → cole a chave → **Salvar Chaves**.
 #### Configuração central (`config/llm.yaml`)
 
 ```yaml
-active: gemini                  # Provedor usado primeiro
+active: gemini                  # Provedor usado primeiro (o ativo vai sempre no topo da chain)
 fallback_chain:                 # Ordem de fallback (erros recuperáveis)
-  - gemini
   - nvidia
   - openai_compat
 max_retries: 3                  # Tentativas por provedor (backoff exponencial)
@@ -207,10 +206,10 @@ backoff_base: 2.0               # Base do backoff: base^(n-1) segundos
 providers:
   gemini:
     enabled: true
-    model: gemini-3.5-flash
+    model: gemini-3.5-flash-lite   # validado: 100% de acerto no schema, ~2s/doc
   nvidia:
     enabled: true
-    model: nvidia/nemotron-3-super-120b-a12b
+    model: thinkingmachines/inkling-2-mini   # fallback validado (5/5 docs, ~15s/doc)
     endpoint: https://integrate.api.nvidia.com/v1
   openai_compat:
     enabled: false              # Ative para qualquer endpoint OpenAI-compatible

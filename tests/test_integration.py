@@ -72,6 +72,22 @@ class TestSpiderRegistry:
         assert type(spider).__name__ == "HtmlListSpider"
 
 
+class TestImodocsSelectorCandidates:
+    def test_defaults_when_not_configured(self):
+        from crawler.spiders.adapters.imodocs import _selector_candidates
+
+        assert _selector_candidates(None, ["#a", "#b"]) == ["#a", "#b"]
+        assert _selector_candidates("  ", ["#a"]) == ["#a"]
+
+    def test_configured_selector_comes_first_without_duplicates(self):
+        from crawler.spiders.adapters.imodocs import _selector_candidates
+
+        assert _selector_candidates("#custom", ["#a", "#custom", "#a"]) == [
+            "#custom",
+            "#a",
+        ]
+
+
 # ── 2. Storage ──────────────────────────────────────────────────────
 
 
@@ -150,14 +166,14 @@ class TestNormalizer:
         assert result.status == "R"
         assert issues == []
 
-    def test_normalize_np_preserves_action(self):
+    def test_normalize_np_clears_action(self):
         from processor.normalizer import normalize
 
         data = {**SAMPLE_LLM_RESPONSE, "aplicacao": "NP"}
         result, issues = normalize(data)
         assert result.aplicacao == "NP"
-        # NP preserves the action (it's up to the validator to decide)
-        assert result.acao_sugerida is not None
+        # Regra dura do prompt.yaml: NP implica acao_sugerida = null
+        assert result.acao_sugerida is None
         assert issues == []
 
 

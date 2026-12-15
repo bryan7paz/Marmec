@@ -200,6 +200,39 @@ class TestPipelineEndpoints:
         assert resp.status_code == 200
         assert resp.json()["ok"] is False
 
+    def test_run_rejects_loopback_url(self, client):
+        resp = client.post("/pipeline/run", json={"url": "http://127.0.0.1:8000/admin"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is False
+        assert "bloqueada" in body["error"]
+
+    def test_run_rejects_cloud_metadata_url(self, client):
+        resp = client.post(
+            "/pipeline/run",
+            json={"url": "http://169.254.169.254/latest/meta-data/"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is False
+        assert "bloqueada" in body["error"]
+
+    def test_run_rejects_hostname_resolving_to_private_ip(self, client, monkeypatch):
+        monkeypatch.setattr("core.net_guard.resolve_host", lambda host, port=None: ["10.0.0.7"])
+        resp = client.post("/pipeline/run", json={"url": "https://intranet.example/"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is False
+        assert "bloqueada" in body["error"]
+
+    def test_validate_accepts_public_url(self, monkeypatch):
+        from api.routes.pipeline import AnalyzeRequest, _validate
+
+        monkeypatch.setattr(
+            "core.net_guard.resolve_host", lambda host, port=None: ["93.184.216.34"]
+        )
+        assert _validate(AnalyzeRequest(url="https://example.com/")) is None
+
     def test_stop(self, client):
         resp = client.post("/pipeline/stop")
         assert resp.status_code in (200, 404)

@@ -3,12 +3,24 @@
 from __future__ import annotations
 
 import re
+import tempfile
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 from core.config import load_env, logger
 
 from crawler.spiders.base import BaseSpider, Item
+
+
+def _selector_candidates(configured: str | None, defaults: list[str]) -> list[str]:
+    """Seletores na ordem: o configurado em ``source["auth"]`` (se houver) + padrões."""
+    candidates: list[str] = []
+    if configured and configured.strip():
+        candidates.append(configured.strip())
+    for selector in defaults:
+        if selector not in candidates:
+            candidates.append(selector)
+    return candidates
 
 
 class ImodocsAdapter(BaseSpider):
@@ -31,31 +43,216 @@ class ImodocsAdapter(BaseSpider):
             )
 
         login_url = auth.get("login_url", f"{self.BASE_URL}/en/LogOn")
-        username_sel = auth.get("username_selector", "#Username")
-        password_sel = auth.get("password_selector", "#Password")
-        submit_sel = auth.get("submit_selector", "input[type=submit], button[type=submit]")
 
         all_items: list[Item] = []
 
         async with get_browser() as page:
             # Login
             logger.info("Fazendo login no IMODOCS...")
-            await page.goto(login_url, wait_until="domcontentloaded", timeout=60000)
+            await page.goto(login_url, wait_until="domcontentloaded", timeout=120000)
 
             try:
-                await page.fill(username_sel, user, timeout=15000)
-                await page.fill(password_sel, password, timeout=10000)
-                await page.click(submit_sel, timeout=10000)
-                await page.wait_for_load_state("networkidle", timeout=30000)
+                # Wait for username field to be visible with multiple selector attempts
+                username_selectors = _selector_candidates(
+                    auth.get("username_selector"),
+                    [
+                        "#ctl00_cpMain_txtUsername",
+                        "input[name*='Username' i]",
+                        "input[id*='User' i]",
+                        "input[type='text'][name*='user' i]",
+                        "input[placeholder*='User' i]",
+                    ],
+                )
+
+                username_filled = False
+                for selector in username_selectors:
+                    try:
+                        await page.wait_for_selector(selector, state="visible", timeout=10000)
+                        await page.fill(selector, user, timeout=10000)
+                        username_filled = True
+                        logger.info(f"Username preenchido com seletor: {selector}")
+                        break
+                    except Exception:
+                        continue
+
+                if not username_filled:
+                    # Debug: dump page content to understand what's happening
+                    html = await page.content()
+                    logger.warning(
+                        f"Username não encontrado. Page title: {await page.title()}. URL: {page.url}"
+                    )
+                    # Save debug HTML for inspection
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", suffix=".html", delete=False, encoding="utf-8"
+                    ) as f:
+                        f.write(html)
+                        logger.warning(f"Debug HTML salvo em: {f.name}")
+                    raise RuntimeError(
+                        "Campo de username não encontrado no IMODOCS. Verifique seletores."
+                    )
+
+                # Click "Next" button to proceed to password step
+                next_selectors = _selector_candidates(
+                    auth.get("next_selector"),
+                    [
+                        "#ctl00_cpMain_btnStep1",
+                        "input[name*='btnStep1']",
+                        "input[value='Next']",
+                        "button:has-text('Next')",
+                    ],
+                )
+
+                next_clicked = False
+                for selector in next_selectors:
+                    try:
+                        await page.wait_for_selector(selector, state="visible", timeout=5000)
+                        await page.click(selector, timeout=10000)
+                        await page.wait_for_load_state("networkidle", timeout=30000)
+                        next_clicked = True
+                        logger.info(f"Botão Next clicado com seletor: {selector}")
+                        break
+                    except Exception:
+                        continue
+
+                if not next_clicked:
+                    raise RuntimeError("Botão Next não encontrado no IMODOCS")
+
+            except Exception as exc:
+                raise RuntimeError(f"Falha no login IMODOCS (username/next): {exc}") from exc
+
+            logger.info("Etapa 1 concluída, aguardando campo de senha...")
+
+            # Now wait for password field
+            try:
+                # Wait for password field to be visible with multiple selector attempts
+                password_selectors = _selector_candidates(
+                    auth.get("password_selector"),
+                    [
+                        "#ctl00_cpMain_txtPassword",
+                        "input[name*='Password' i]",
+                        "input[id*='Password' i]",
+                        "input[type='password']",
+                        "input[type='password'][name*='pass' i]",
+                        "input[id*='Pass' i]",
+                        "input[name*='Pass' i]",
+                        "input[placeholder*='Pass' i]",
+                        "input[placeholder*='Senha' i]",
+                        "input[placeholder*='Password' i]",
+                        "input[id*='password' i]",
+                        "input[name*='password' i]",
+                    ],
+                )
+
+                password_filled = False
+                for selector in password_selectors:
+                    try:
+                        await page.wait_for_selector(selector, state="visible", timeout=10000)
+                        await page.fill(selector, password, timeout=10000)
+                        password_filled = True
+                        logger.info(f"Password preenchido com seletor: {selector}")
+                        break
+                    except Exception:
+                        continue
+
+                # Strategy 2: If no selector worked, try to find ANY password input
+                if not password_filled:
+                    logger.info("Tentando encontrar qualquer campo de senha na página...")
+                    try:
+                        password_inputs = await page.query_selector_all("input[type='password']")
+                        if password_inputs:
+                            for inp in password_inputs:
+                                try:
+                                    await inp.fill(password, timeout=10000)
+                                    password_filled = True
+                                    logger.info("Password preenchido via query_selector_all")
+                                    break
+                                except Exception:
+                                    continue
+                    except Exception:
+                        pass
+
+                # Strategy 3: Try to find by label association
+                if not password_filled:
+                    try:
+                        labels = await page.query_selector_all("label")
+                        for label in labels:
+                            text = await label.inner_text()
+                            if any(kw in text.lower() for kw in ["password", "senha"]):
+                                for_attr = await label.get_attribute("for")
+                                if for_attr:
+                                    inp = await page.query_selector(f"#{for_attr}")
+                                    if inp:
+                                        await inp.fill(password, timeout=10000)
+                                        password_filled = True
+                                        logger.info("Password preenchido via label association")
+                                        break
+                    except Exception:
+                        pass
+
+                # Strategy 4: Try to find by aria-label or aria-labelledby
+                if not password_filled:
+                    try:
+                        inputs = await page.query_selector_all(
+                            "input[aria-label*='Password' i], input[aria-label*='Senha' i], input[aria-labelledby*='Password' i], input[aria-labelledby*='Senha' i]"
+                        )
+                        for inp in inputs:
+                            try:
+                                await inp.fill(password, timeout=10000)
+                                password_filled = True
+                                logger.info("Password preenchido via aria-label")
+                                break
+                            except Exception:
+                                continue
+                    except Exception:
+                        pass
+
+                if not password_filled:
+                    # Debug: dump page content
+                    html = await page.content()
+                    logger.warning(
+                        f"Password não encontrado. Page title: {await page.title()}. URL: {page.url}"
+                    )
+                    with tempfile.NamedTemporaryFile(
+                        mode="w", suffix=".html", delete=False, encoding="utf-8"
+                    ) as f:
+                        f.write(html)
+                        logger.warning(f"Debug HTML salvo em: {f.name}")
+                    raise RuntimeError(
+                        "Campo de senha não encontrado no IMODOCS. Verifique seletores."
+                    )
+
+                # Submit button
+                submit_selectors = _selector_candidates(
+                    auth.get("submit_selector"),
+                    [
+                        "input[type=submit]",
+                        "button[type=submit]",
+                        "button:has-text('Login')",
+                        "button:has-text('Sign in')",
+                        "button:has-text('Entrar')",
+                        "input[value*='Login' i]",
+                        "input[value*='Sign' i]",
+                    ],
+                )
+
+                submit_clicked = False
+                for selector in submit_selectors:
+                    try:
+                        await page.wait_for_selector(selector, state="visible", timeout=5000)
+                        await page.click(selector, timeout=10000)
+                        submit_clicked = True
+                        logger.info(f"Submit clicado com seletor: {selector}")
+                        break
+                    except Exception:
+                        continue
+
+                if not submit_clicked:
+                    raise RuntimeError("Botão de submit não encontrado no IMODOCS")
+
+                await page.wait_for_load_state("networkidle", timeout=60000)
+
             except Exception as exc:
                 raise RuntimeError(f"Falha no login IMODOCS: {exc}") from exc
-
-            logger.info("Login OK, buscando documentos...")
-
-            # Navigate to document listing page
-            search_url = auth.get("search_url", f"{self.BASE_URL}/en/Search")
-            await page.goto(search_url, wait_until="domcontentloaded", timeout=60000)
-            await page.wait_for_load_state("networkidle", timeout=30000)
 
             # Extract items from current page
             html = await page.content()
@@ -71,7 +268,7 @@ class ImodocsAdapter(BaseSpider):
                     if not next_btn:
                         break
                     await next_btn.click()
-                    await page.wait_for_load_state("networkidle", timeout=20000)
+                    await page.wait_for_load_state("networkidle", timeout=30000)
                     html = await page.content()
                     items = self._extract_items(html)
                     if not items:
@@ -161,4 +358,5 @@ class ImodocsAdapter(BaseSpider):
                 if len(groups[0]) == 4:
                     return f"{groups[0]}-{groups[1].zfill(2)}-{groups[2].zfill(2)}"
                 return f"{groups[2]}-{groups[1].zfill(2)}-{groups[0].zfill(2)}"
+
         return None

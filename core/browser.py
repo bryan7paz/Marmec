@@ -34,6 +34,18 @@ async def _shutdown() -> None:
         _pw = None
 
 
+async def _guarded_route(route) -> None:
+    """Intercepta todas as requisições do Chromium e bloqueia destinos não públicos."""
+    from .net_guard import is_allowed_browser_url
+
+    url = route.request.url
+    allowed = await asyncio.to_thread(is_allowed_browser_url, url)
+    if allowed:
+        await route.continue_()
+    else:
+        await route.abort("blockedbyclient")
+
+
 def _schedule_idle_close() -> None:
     """Close the pooled browser after a period with no active use."""
     global _idle_task
@@ -76,6 +88,7 @@ async def get_browser() -> AsyncGenerator:
             _browser = await _pw.chromium.launch(headless=True)
 
     page = await _browser.new_page()
+    await page.route("**/*", _guarded_route)
     try:
         yield page
     finally:

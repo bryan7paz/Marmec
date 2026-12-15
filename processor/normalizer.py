@@ -97,6 +97,15 @@ def normalize(raw: dict[str, Any]) -> tuple[RegulatoryAnalysis, list[ValidationI
             continue
         value = raw[field_name]
 
+        # Listas viram texto (ex.: o LLM devolve itens como array em vez de string)
+        if isinstance(value, list) and field_name not in ENUM_FIELDS:
+            value = (
+                "; ".join(
+                    str(v).strip() for v in value if v is not None and str(v).strip()
+                )
+                or None
+            )
+
         if field_name in ENUM_FIELDS:
             coerced, issue = _coerce_enum(field_name, value)
             if issue:
@@ -112,8 +121,10 @@ def normalize(raw: dict[str, Any]) -> tuple[RegulatoryAnalysis, list[ValidationI
         else:
             data[field_name] = value
 
-    # Regra de negócio preservada: NP não limpa ação aqui — o prompt instrui o
-    # LLM a devolver null, mas se vier ação, cabe ao validador humano decidir.
+    # Regra dura do prompt.yaml: se aplicacao = "NP", acao_sugerida = null.
+    # O campo não fica "perdido": a limpeza é derivada da classificação.
+    if data.get("aplicacao") == "NP":
+        data["acao_sugerida"] = None
 
     return RegulatoryAnalysis(**data), issues
 

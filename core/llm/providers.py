@@ -97,6 +97,20 @@ class BaseProvider:
         raise NotImplementedError
 
 
+def structured_response_schema() -> type | None:
+    """Schema Pydantic do pipeline (campos + enums permitidos).
+
+    Import tardio para não criar ciclo ``core -> processor`` na importação.
+    Só a ausência do módulo degrada para None; qualquer outro erro (ex.:
+    schema quebrado) propaga em vez de enviar chamada sem schema.
+    """
+    try:
+        from processor.schema import RegulatoryAnalysis
+    except ImportError:  # pragma: no cover - defensivo
+        return None
+    return RegulatoryAnalysis
+
+
 class GeminiProvider(BaseProvider):
     """Google Gemini via SDK google-genai (sucessor do google-generativeai)."""
 
@@ -143,6 +157,7 @@ class GeminiProvider(BaseProvider):
                 system_instruction=system_prompt,
                 temperature=0.0,
                 response_mime_type="application/json",
+                response_schema=structured_response_schema(),
                 http_options=types.HttpOptions(timeout=int(timeout * 1000)),
             ),
         )

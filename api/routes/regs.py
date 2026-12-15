@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, false, func, or_
 from sqlalchemy.orm import Session
 
 from .. import models
@@ -48,25 +48,52 @@ def _accent_expr(col, dialect: str):
     return func.unaccent(col)
 
 
+def _normalize_term(term: str, dialect: str) -> str:
+    """Normaliza o termo do mesmo jeito que a coluna, no dialeto atual."""
+    if dialect == "postgresql":
+        return term.translate(str.maketrans(_PG_FROM, _PG_TO))
+    return _strip_accents(term)
+
+
+def _like_pattern(term: str, dialect: str) -> str | None:
+    """Monta o padrão LIKE com ``%``/``_`` literais escapados.
+
+    Retorna ``None`` quando o termo fica vazio após a normalização — nesse
+    caso ele não pode virar um padrão ``%%`` (que traria tudo).
+    """
+    term = _normalize_term(term, dialect).strip()
+    if not term:
+        return None
+    # A barra invertida precisa ser escapada primeiro para não escapar
+    # os escapes de % e _ adicionados logo depois.
+    term = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{term}%"
+
+
 def _search_filter(q: str, dialect: str):
     """Build accent-insensitive search filter.
 
     - `"frase com aspas"` → exact substring (accent-insensitive)
     - multi-word → every word must match at least one field (AND)
+    - ``%`` and ``_`` são tratados como texto, não como curingas do LIKE
     """
     q = q.strip()
     cols = [getattr(models.RegulatoryAnalysis, f) for f in _SEARCH_FIELDS]
 
     if q.startswith('"') and q.endswith('"') and len(q) >= 2:
-        phrase = _strip_accents(q[1:-1].strip())
-        if not phrase:
-            return None
-        return or_(*[_accent_expr(c, dialect).ilike(f"%{phrase}%") for c in cols])
+        terms = [q[1:-1].strip()]
+    else:
+        terms = q.split()
 
-    words = [_strip_accents(w) for w in q.split() if w]
-    if not words:
-        return None
-    return and_(*[or_(*[_accent_expr(c, dialect).ilike(f"%{w}%") for c in cols]) for w in words])
+    patterns = [p for p in (_like_pattern(t, dialect) for t in terms) if p]
+    if not patterns:
+        # Nada utilizável após normalização: filtro que não retorna linha
+        # alguma (antes, o filtro era omitido e a busca trazia tudo).
+        return false()
+
+    return and_(
+        *[or_(*[_accent_expr(c, dialect).ilike(p, escape="\\") for c in cols]) for p in patterns]
+    )
 
 
 # ── List with search + filters + pagination ────────────────────────
