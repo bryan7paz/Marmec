@@ -222,3 +222,159 @@ class TestHtmlListSpider:
         items, stats = self._run_fetch(monkeypatch, page)
         assert [i.title for i in items] == ["Norma 001"]
         assert stats["kept"] == 1
+
+
+class TestFollowSections:
+    """Hub sem documentos: segue as seções (1 nível) em vez de devolver menus."""
+
+    class _Response:
+        def __init__(self, status: int) -> None:
+            self.status = status
+
+    class _Page:
+        def __init__(self, pages: dict[str, tuple[int, str]]) -> None:
+            self.pages = pages
+            self.visited: list[str] = []
+            self.current = ""
+
+        async def goto(self, url, *args, **kwargs):
+            self.visited.append(url)
+            self.current = url
+            status, _html = self.pages.get(url, (404, ""))
+            return TestFollowSections._Response(status)
+
+        async def content(self) -> str:
+            return self.pages.get(self.current, (0, ""))[1]
+
+    class _Browser:
+        def __init__(self, page) -> None:
+            self._page = page
+
+        async def __aenter__(self):
+            return self._page
+
+        async def __aexit__(self, *exc):
+            return False
+
+    def _run(self, monkeypatch, page, source: dict | None = None):
+        import asyncio
+
+        import core.browser
+        from crawler.spiders.html_list import HtmlListSpider
+
+        monkeypatch.setattr(core.browser, "get_browser", lambda: TestFollowSections._Browser(page))
+        src = {
+            "id": "hub",
+            "url": "https://example.com/hub",
+            "follow_depth": 1,
+            **(source or {}),
+        }
+        return asyncio.run(HtmlListSpider(src).fetch_items())
+
+    def test_hub_replaced_by_section_documents(self, monkeypatch):
+        page = self._Page(
+            {
+                "https://example.com/hub": (
+                    200,
+                    """
+                    <a href="/secao-a">Portarias</a>
+                    <a href="/secao-b">Normas</a>
+                    """,
+                ),
+                "https://example.com/secao-a": (
+                    200,
+                    '<a href="/docs/norma-1.pdf">Norma 001</a>'
+                    '<a href="/docs/norma-2.pdf">Norma 002 de 12/11/2026</a>',
+                ),
+                "https://example.com/secao-b": (
+                    200,
+                    '<a href="/docs/res-9.pdf">Resolução 009</a>',
+                ),
+            }
+        )
+        items, stats = self._run(monkeypatch, page)
+
+        urls = sorted(i.url for i in items)
+        assert urls == [
+            "https://example.com/docs/norma-1.pdf",
+            "https://example.com/docs/norma-2.pdf",
+            "https://example.com/docs/res-9.pdf",
+        ]
+        assert all("parent_url" in i.extra for i in items)
+        assert stats["followed_sections"] == 2
+        assert stats["section_errors"] == 0
+        assert stats["kept"] == 3
+
+    def test_self_link_does_not_block_following(self, monkeypatch):
+        """Breadcrumb apontando para a própria página não conta como documento."""
+        page = self._Page(
+            {
+                "https://example.com/hub": (
+                    200,
+                    '<a href="/hub">Hub</a><a href="/secao-a">Portarias</a>',
+                ),
+                "https://example.com/secao-a": (200, '<a href="/n.pdf">Norma 1</a>'),
+            }
+        )
+        items, stats = self._run(monkeypatch, page)
+
+        assert [i.url for i in items] == ["https://example.com/n.pdf"]
+        assert stats["followed_sections"] == 1
+
+    def test_hub_link_back_from_section_is_not_a_document(self, monkeypatch):
+        """Menu das seções linkando de volta ao hub não vira item."""
+        page = self._Page(
+            {
+                "https://example.com/hub": (200, '<a href="/secao-a">Portarias</a>'),
+                "https://example.com/secao-a": (
+                    200,
+                    '<a href="/hub">Hub</a><a href="/n.pdf">Norma 1</a>',
+                ),
+            }
+        )
+        items, _stats = self._run(monkeypatch, page)
+
+        assert [i.url for i in items] == ["https://example.com/n.pdf"]
+
+    def test_page_with_documents_does_not_follow(self, monkeypatch):
+        page = self._Page(
+            {
+                "https://example.com/hub": (
+                    200,
+                    '<a href="/circular-1.pdf">Circular 001</a><a href="/secao-a">Seção</a>',
+                ),
+            }
+        )
+        items, stats = self._run(monkeypatch, page)
+
+        assert page.visited == ["https://example.com/hub"]
+        assert "followed_sections" not in stats
+        assert [i.title for i in items] == ["Circular 001"]
+
+    def test_section_failure_does_not_abort_the_source(self, monkeypatch):
+        page = self._Page(
+            {
+                "https://example.com/hub": (
+                    200,
+                    '<a href="/quebrada">Norma quebrada</a><a href="/ok">Norma 7</a>',
+                ),
+                "https://example.com/quebrada": (500, ""),
+                "https://example.com/ok": (200, '<a href="n.pdf">Norma 7</a>'),
+            }
+        )
+        items, stats = self._run(monkeypatch, page)
+
+        assert [i.title for i in items] == ["Norma 7"]
+        assert stats["section_errors"] == 1
+        assert stats["followed_sections"] == 1
+
+    def test_follow_depth_zero_keeps_section_links(self, monkeypatch):
+        page = self._Page(
+            {
+                "https://example.com/hub": (200, '<a href="/secao-a">Portarias</a>'),
+            }
+        )
+        items, _stats = self._run(monkeypatch, page, {"follow_depth": 0})
+
+        assert [i.url for i in items] == ["https://example.com/secao-a"]
+        assert page.visited == ["https://example.com/hub"]

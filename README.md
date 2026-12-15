@@ -285,6 +285,27 @@ IMODOCS_PASSWORD=sua_senha
 
 > O IMODOCS requer uma assinatura válida da IMO.
 
+O portal do IMO protege o login com **Cloudflare Turnstile** (CAPTCHA), que
+barra a automação. Nesse caso, autentique uma vez manualmente e salve a sessão:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\imodocs_login.py
+```
+
+O script abre um Chromium visível, espera você concluir o login e grava os
+cookies em `data/imodocs_state.json` (ignorado pelo git). A partir daí o
+`ImodocsAdapter` reusa a sessão e só volta a pedir login quando ela expira
+(o log avisa). Para usar outro arquivo, defina `IMODOCS_STORAGE_STATE`.
+
+#### Páginas "hub" (2 níveis)
+
+Quando a URL colada é só um índice de seções (ex.: `.../legislacao/portarias-1`,
+`amp.gob.pa/normatividad`), o sistema abre até 12 seções do mesmo site e extrai
+os documentos de dentro delas — apenas se a página inicial não trouxe nenhum
+documento, para não gastar análise à toa. Seções com erro são registradas em
+`section_errors` e não derrubam a fonte. O limite é configurável por fonte
+(`follow_depth`, padrão `1` para URLs coladas).
+
 ---
 
 ## Uso

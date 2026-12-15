@@ -67,13 +67,17 @@ def _schedule_idle_close() -> None:
 
 
 @asynccontextmanager
-async def get_browser() -> AsyncGenerator:
+async def get_browser(storage_state=None) -> AsyncGenerator:
     """Yield a shared Playwright Chromium browser instance.
 
     Lazily initialised on first use; reused across all subsequent calls.
     A new page is created per call and closed on exit. After
     BROWSER_IDLE_TIMEOUT seconds without use (default 300) the browser is
     closed automatically to keep the app light; it reopens on next use.
+
+    ``storage_state`` (caminho do JSON salvo por ``context.storage_state``)
+    cria um contexto autenticado isolado, útil para portais com CAPTCHA
+    (IMODOCS). Sem ele, o comportamento é o de sempre (página avulsa).
     """
     global _browser, _pw, _idle_task
     from playwright.async_api import async_playwright
@@ -87,12 +91,19 @@ async def get_browser() -> AsyncGenerator:
             logger.info("Iniciando browser pool compartilhado...")
             _browser = await _pw.chromium.launch(headless=True)
 
-    page = await _browser.new_page()
+    context = None
+    if storage_state is not None:
+        context = await _browser.new_context(storage_state=str(storage_state))
+        page = await context.new_page()
+    else:
+        page = await _browser.new_page()
     await page.route("**/*", _guarded_route)
     try:
         yield page
     finally:
         await page.close()
+        if context is not None:
+            await context.close()
         _schedule_idle_close()
 
 

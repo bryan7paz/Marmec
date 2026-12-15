@@ -308,4 +308,7 @@ reprocessado depois.
 ### IMODOCS login falha
 1. Verifique credenciais em `config/secrets.env`
 2. Teste manualmente no navegador
-3. Teste a URL em **Nova Análise** — o IMODOCS é detectado pelo domínio (`docs.imo.org`)
+3. Se o log citar **CAPTCHA (Cloudflare Turnstile)**, salve a sessão manualmente:
+   `python scripts/imodocs_login.py` grava `data/imodocs_state.json` e o adapter
+   reusa os cookies. Rode de novo quando o log indicar que a sessão expirou.
+4. Teste a URL em **Nova Análise** — o IMODOCS é detectado pelo domínio (`docs.imo.org`)

@@ -66,6 +66,10 @@ class TestSourceFromUrl:
         assert src["url"] == "https://www.iacs.org.uk/normas"
         assert src["type"] == "html_list"
 
+    def test_follows_sections_by_default(self):
+        assert source_from_url("https://www.example.com/hub")["follow_depth"] == 1
+        assert source_from_url("https://www.example.com/hub", follow_depth=0)["follow_depth"] == 0
+
     def test_strips_www(self):
         assert source_from_url("https://www.example.com/x")["id"] == "example.com"
 

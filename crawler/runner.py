@@ -87,11 +87,12 @@ def _split_fetch_result(
     }
 
 
-def source_from_url(url: str) -> dict[str, Any]:
+def source_from_url(url: str, follow_depth: int = 1) -> dict[str, Any]:
     """Build an ad-hoc source config from a user-pasted URL.
 
     The source id is the domain, so dedup ("seen") and the "Fonte"
-    filter work per analyzed domain.
+    filter work per analyzed domain. ``follow_depth=1`` segue os links de
+    seção quando a página é um hub (sem documentos próprios).
     """
     from urllib.parse import urlparse
 
@@ -101,6 +102,7 @@ def source_from_url(url: str) -> dict[str, Any]:
         "name": domain,
         "url": url,
         "type": "html_list",
+        "follow_depth": max(0, int(follow_depth)),
     }
 
 

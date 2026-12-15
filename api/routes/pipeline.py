@@ -27,6 +27,8 @@ class AnalyzeRequest(BaseModel):
     url: str
     date_from: str | None = None
     date_to: str | None = None
+    # Segue links de seção quando a página é só um hub (padrão: ligado)
+    follow_sections: bool = True
 
 
 def _validate(body: AnalyzeRequest) -> str | None:
@@ -65,7 +67,7 @@ def _analyze_background(body: AnalyzeRequest) -> None:
         from core.browser import close_pool
         from crawler.runner import run_source, source_from_url
 
-        source = source_from_url(body.url.strip())
+        source = source_from_url(body.url.strip(), follow_depth=1 if body.follow_sections else 0)
 
         async def _crawl() -> list[dict]:
             try:
