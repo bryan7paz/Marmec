@@ -211,4 +211,3 @@ class TestFatalProviderErrors:
         remaining = [json.loads(line)["sha256"] for line in q.read_text().splitlines() if line]
         assert remaining == ["a"]  # 'a' fica; 'b' (qualidade) sai
         assert pipeline_state.snapshot()["errors"] == []
-
