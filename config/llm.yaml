@@ -7,7 +7,7 @@ max_retries: 3
 providers:
   gemini:
     enabled: true
-    model: gemini-3.5-flash-lite
+    model: gemini-3.5-flash
   nvidia:
     enabled: true
     endpoint: https://integrate.api.nvidia.com/v1
