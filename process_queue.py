@@ -15,11 +15,27 @@ from pathlib import Path
 from api import models, persistence
 from api.database import Base, SessionLocal, engine
 from core.config import logger
-from core.llm.errors import LLMError
+from core.llm.errors import (
+    LLMError,
+    ProviderAuthError,
+    ProviderBadRequestError,
+    ProviderConfigError,
+    ProviderNotFoundError,
+)
+from core.pipeline_state import pipeline_state
 from processor import pipeline
 from sqlalchemy import select
 
 QUEUE_PATH = Path(__file__).resolve().parent / "data" / "queue.jsonl"
+
+# Erros de configuração do provedor: não adianta tentar o próximo documento —
+# todos falhariam pelo mesmo motivo. A fila é interrompida e preservada.
+FATAL_PROVIDER_ERRORS = (
+    ProviderConfigError,
+    ProviderAuthError,
+    ProviderNotFoundError,
+    ProviderBadRequestError,
+)
 
 
 def _to_iso(value: str | None) -> date | None:
@@ -70,14 +86,21 @@ def process_queue(
             logger.warning("Descartando %s: %s", record.get("title"), exc)
             processed_hashes.append(sha)
             continue
+        except FATAL_PROVIDER_ERRORS as exc:
+            # Erro de configuração/autenticação/modelo: interrompe a fila.
+            # O documento atual e os restantes permanecem para reprocessar
+            # depois de corrigir a configuração do provedor.
+            provider = getattr(exc, "provider", None) or "desconhecido"
+            msg = (
+                f"Fila interrompida por erro de configuração do provedor "
+                f"'{provider}' ({type(exc).__name__}): {str(exc)[:300]}"
+            )
+            logger.error(msg)
+            pipeline_state.add_error(msg)
+            break
         except LLMError as exc:
-            # Erro tipado do LLM Router (fase 4): decisão por classe.
-            #   - Config/auth (fatal): sem retry que resolva — mantém na fila
-            #     para o usuário corrigir config e reprocessar.
-            #   - Indisponibilidade esgotada (recoverable=False na prática):
-            #     mantém na fila também — o pipeline inteiro falhou, não o doc.
-            # Em ambos os casos NÃO descartamos o documento: a fila preserva
-            # o trabalho e o item é reprocessado quando o LLM voltar.
+            # Erro tipado transitório (indisponibilidade/rate limit esgotados):
+            # mantém o item na fila e segue para os próximos documentos.
             logger.warning(
                 "LLM %s ao processar %s — item mantido na fila: %s",
                 type(exc).__name__,
