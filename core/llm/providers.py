@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from enum import Enum
+from typing import Any, get_args
 
 from .errors import (
     EmptyResponseError,
@@ -125,6 +126,45 @@ def structured_response_schema() -> type | None:
     except ImportError:  # pragma: no cover - defensivo
         return None
     return RegulatoryAnalysis
+
+
+def structured_contract_text() -> str:
+    """Contrato textual do JSON (campos + valores permitidos) gerado do schema.
+
+    O modo ``json_object`` da API OpenAI-compatível não impõe schema; repetir o
+    contrato no prompt de sistema garante o mesmo alinhamento do Gemini.
+    """
+    try:
+        from processor.schema import RegulatoryAnalysis
+    except ImportError:  # pragma: no cover - defensivo
+        return ""
+
+    lines = [
+        "Formato de saída obrigatório: responda SOMENTE com um objeto JSON válido, "
+        "com exatamente estas chaves:"
+    ]
+    for name, model_field in RegulatoryAnalysis.model_fields.items():
+        enum_cls = next(
+            (
+                arg
+                for arg in get_args(model_field.annotation)
+                if isinstance(arg, type) and issubclass(arg, Enum)
+            ),
+            None,
+        )
+        if (
+            enum_cls is None
+            and isinstance(model_field.annotation, type)
+            and issubclass(model_field.annotation, Enum)
+        ):
+            enum_cls = model_field.annotation
+        desc = f" — {model_field.description}" if model_field.description else ""
+        if enum_cls is not None:
+            allowed = ", ".join(str(e.value) for e in enum_cls)
+            lines.append(f"- {name}: use APENAS um destes valores: {allowed}{desc}")
+        else:
+            lines.append(f"- {name}: string ou null{desc}")
+    return "\n".join(lines)
 
 
 class GeminiProvider(BaseProvider):
@@ -239,6 +279,13 @@ class OpenAICompatProvider(BaseProvider):
         from openai import APIStatusError, OpenAI
 
         start = time.perf_counter()
+        # json_object não impõe schema: inclui o contrato do pipeline no system
+        # prompt (exceto no teste de conexão, que espera apenas {"ok": true}).
+        effective_system = system_prompt
+        if response_schema is not None:
+            contract = structured_contract_text()
+            if contract:
+                effective_system = f"{system_prompt}\n\n{contract}"
         client = OpenAI(
             api_key=api_key,
             base_url=base_url or self.default_base_url or None,
@@ -252,7 +299,7 @@ class OpenAICompatProvider(BaseProvider):
                 temperature=0.0,
                 response_format={"type": "json_object"},
                 messages=[
-                    {"role": "system", "content": system_prompt},
+                    {"role": "system", "content": effective_system},
                     {"role": "user", "content": user_prompt},
                 ],
             )

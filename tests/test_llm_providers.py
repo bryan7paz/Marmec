@@ -173,7 +173,7 @@ class TestGeminiResponseSchema:
         monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
 
         resp = GeminiProvider().invoke(
-            "Responda apenas com JSON válido: {\"ok\": true}",
+            'Responda apenas com JSON válido: {"ok": true}',
             "teste de conexão",
             "gemini-x",
             "key",
@@ -185,3 +185,83 @@ class TestGeminiResponseSchema:
         assert captured["response_schema"] is None
         assert captured["response_mime_type"] == "application/json"
         assert resp.text == '{"ok": true}'
+
+
+class TestOpenAICompatContract:
+    """OpenAI-compatível (NVIDIA etc.) recebe campos/valores do schema no prompt."""
+
+    def _install_fake_openai(self, monkeypatch, captured):
+        import sys
+        import types
+
+        class FakeAPIStatusError(Exception):
+            status_code = 500
+
+        class FakeCompletions:
+            def create(self, **kwargs):
+                captured.update(kwargs)
+                choice = types.SimpleNamespace(
+                    message=types.SimpleNamespace(content='{"ok": true}'),
+                    finish_reason="stop",
+                )
+                return types.SimpleNamespace(choices=[choice], usage=None)
+
+        class FakeOpenAI:
+            def __init__(self, **kwargs):
+                self.chat = types.SimpleNamespace(completions=FakeCompletions())
+
+        fake = types.ModuleType("openai")
+        fake.OpenAI = FakeOpenAI
+        fake.APIStatusError = FakeAPIStatusError
+        monkeypatch.setitem(sys.modules, "openai", fake)
+
+    def test_contract_lists_all_fields_and_allowed_values(self):
+        from core.llm.providers import structured_contract_text
+        from processor.schema import Aplicacao, Assunto, RegulatoryAnalysis, Status
+
+        text = structured_contract_text()
+        for field_name in RegulatoryAnalysis.model_fields:
+            assert f"- {field_name}:" in text
+        for enum_cls in (Assunto, Aplicacao, Status):
+            for value in enum_cls:
+                assert str(value.value) in text
+
+    def test_openai_compat_appends_contract_to_system_prompt(self, monkeypatch):
+        from core.llm.providers import OpenAICompatProvider
+
+        captured: dict = {}
+        self._install_fake_openai(monkeypatch, captured)
+
+        resp = OpenAICompatProvider().invoke(
+            "SISTEMA", "USER", "modelo-x", "key", "https://api.example/v1", 10
+        )
+
+        system_msg = captured["messages"][0]
+        assert system_msg["role"] == "system"
+        assert system_msg["content"].startswith("SISTEMA")
+        assert "Formato de saída obrigatório" in system_msg["content"]
+        for field_name in ("norma", "assunto", "aplicacao", "status", "acao_sugerida"):
+            assert f"- {field_name}:" in system_msg["content"]
+        assert "SEG, INC, COM, NAV, CON, TRI, AMB, NAU, IMO" in system_msg["content"]
+        assert "D, I, NP" in system_msg["content"]
+        assert "R, N" in system_msg["content"]
+        assert captured["response_format"] == {"type": "json_object"}
+        assert resp.text == '{"ok": true}'
+
+    def test_openai_compat_test_mode_skips_contract(self, monkeypatch):
+        from core.llm.providers import NvidiaProvider
+
+        captured: dict = {}
+        self._install_fake_openai(monkeypatch, captured)
+
+        NvidiaProvider().invoke(
+            'Responda com {"ok": true}',
+            "teste",
+            "modelo-x",
+            "key",
+            "https://integrate.api.nvidia.com/v1",
+            10,
+            response_schema=None,
+        )
+
+        assert captured["messages"][0]["content"] == 'Responda com {"ok": true}'
