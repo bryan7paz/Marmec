@@ -141,6 +141,43 @@ class TestResolveExpected:
         assert entry is None
         assert "casou com 2" in err
 
+    def test_duplicado_entre_abas_prefere_consolidado(self):
+        mensal = {"norma": "NORMA-A - Título", "source_name": "janeiro26", "aplicacao": "I"}
+        consolidado_novo = {
+            "norma": "NORMA-A - Título",
+            "source_name": "consolidado",
+            "aplicacao": "D",
+        }
+        consolidado_antigo = {
+            "norma": "NORMA-A - Título",
+            "source_name": "consolidado",
+            "aplicacao": "I",
+        }
+        base = [consolidado_novo, consolidado_antigo, mensal]
+        entry, err = resolve_expected(base, "NORMA-A - Título")
+        assert entry is consolidado_novo
+        assert err is None
+
+    def test_duplicado_somente_em_abas_mensais_continua_ambiguo(self):
+        base = [
+            {"norma": "NORMA-A - Título", "source_name": "janeiro26"},
+            {"norma": "NORMA-A - Título", "source_name": "fevereiro26"},
+        ]
+        entry, err = resolve_expected(base, "NORMA-A - Título")
+        assert entry is None
+        assert "ambígua" in err
+
+    def test_prefixo_repetido_em_abas_mensais_usa_consolidado(self):
+        alvo = {"norma": "NORMA-A - Título", "source_name": "consolidado"}
+        base = [
+            alvo,
+            {"norma": "NORMA-A - Título", "source_name": "janeiro26"},
+            {"norma": "NORMA-A - Título", "source_name": "fevereiro26"},
+        ]
+        entry, err = resolve_expected(base, "NORMA-A")
+        assert entry is alvo
+        assert err is None
+
 
 class TestBuildEvalConfig:
     def test_override_sem_mutar_original(self):

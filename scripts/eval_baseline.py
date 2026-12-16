@@ -180,6 +180,15 @@ def resolve_expected(
     if len(exact) == 1:
         return exact[0], None
     if len(exact) > 1:
+        # O mesmo normativo aparece em várias abas (Consolidado + mensais) e,
+        # às vezes, em meses diferentes no próprio Consolidado. O Consolidado
+        # é a fonte mais recente (linhas do mais novo para o mais antigo):
+        # prioriza-o e usa a primeira ocorrência.
+        consolidado = [
+            e for e in exact if str(e.get("source_name") or "").strip().casefold() == "consolidado"
+        ]
+        if consolidado:
+            return consolidado[0], None
         return None, f"norma_esperada '{norma_esperada}' ambígua no gabarito ({len(exact)} linhas)"
 
     partial = []
@@ -189,8 +198,17 @@ def resolve_expected(
             continue
         if candidate.startswith(target) or target.startswith(candidate):
             partial.append(entry)
+    consolidado_partial = [
+        e for e in partial if str(e.get("source_name") or "").strip().casefold() == "consolidado"
+    ]
     if len(partial) == 1:
         return partial[0], None
+    if consolidado_partial:
+        # Várias abas mensais repetem o prefixo; o Consolidado desempata
+        # desde que aponte para um único normativo.
+        distinct = {_norm_text(e.get("norma")) for e in consolidado_partial}
+        if len(distinct) == 1:
+            return consolidado_partial[0], None
     if len(partial) > 1:
         return None, (
             f"norma_esperada '{norma_esperada}' casou com {len(partial)} linhas do gabarito"
