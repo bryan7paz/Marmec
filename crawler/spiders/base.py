@@ -36,6 +36,12 @@ class BaseSpider(ABC):
         self.url: str = source.get("url", "")
 
     @abstractmethod
-    async def fetch_items(self) -> list[Item]:
-        """Return the list of items currently published by the source."""
+    async def fetch_items(
+        self,
+    ) -> list[Item] | tuple[list[Item], dict[str, int]]:
+        """Return the list of items currently published by the source.
+
+        Pode devolver ``(items, stats)`` quando o spider mede descartes de
+        link; o runner aceita as duas formas.
+        """
         raise NotImplementedError

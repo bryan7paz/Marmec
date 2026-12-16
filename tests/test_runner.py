@@ -66,8 +66,76 @@ class TestSourceFromUrl:
         assert src["url"] == "https://www.iacs.org.uk/normas"
         assert src["type"] == "html_list"
 
+    def test_follows_sections_by_default(self):
+        assert source_from_url("https://www.example.com/hub")["follow_depth"] == 1
+        assert source_from_url("https://www.example.com/hub", follow_depth=0)["follow_depth"] == 0
+
     def test_strips_www(self):
         assert source_from_url("https://www.example.com/x")["id"] == "example.com"
 
     def test_keeps_subdomain(self):
         assert source_from_url("https://docs.imo.org/en/Search")["id"] == "docs.imo.org"
+
+
+class TestRunSourceFetchContract:
+    """login/sitemap/IMODOCS devolvem lista; html_list devolve (items, stats)."""
+
+    def _patch(self, monkeypatch, runner, records):
+        monkeypatch.setattr(runner.storage, "load_seen", lambda sid: set())
+        monkeypatch.setattr(runner.storage, "item_hash", lambda d: d["url"])
+        monkeypatch.setattr(runner.storage, "save_seen", lambda sid, seen: None)
+        monkeypatch.setattr(
+            runner.storage,
+            "enqueue",
+            lambda d, content: records.append(d) or {"url": d["url"]},
+        )
+
+        async def fake_download(url):
+            return b"%PDF-1.4"
+
+        monkeypatch.setattr(runner, "download", fake_download)
+
+    def test_list_returning_spider(self, monkeypatch):
+        import asyncio
+
+        from crawler import runner
+
+        class FakeSpider:
+            async def fetch_items(self):
+                return [_item("doc", "2024-06-15")]
+
+        monkeypatch.setattr(runner, "get_spider", lambda source: FakeSpider())
+        records: list = []
+        self._patch(monkeypatch, runner, records)
+
+        result, stats = asyncio.run(runner.run_source({"id": "x", "url": "https://x.example/"}))
+
+        assert [r["url"] for r in result] == ["https://example.com/doc.pdf"]
+        assert stats["total_links"] == 1
+        assert stats["kept"] == 1
+
+    def test_stats_tuple_is_preserved(self, monkeypatch):
+        import asyncio
+
+        from crawler import runner
+
+        class FakeSpider:
+            async def fetch_items(self):
+                return (
+                    [_item("doc", "2024-06-15")],
+                    {
+                        "total_links": 9,
+                        "discarded_blacklist": 4,
+                        "discarded_keywords": 4,
+                        "kept": 1,
+                    },
+                )
+
+        monkeypatch.setattr(runner, "get_spider", lambda source: FakeSpider())
+        records: list = []
+        self._patch(monkeypatch, runner, records)
+
+        _, stats = asyncio.run(runner.run_source({"id": "x", "url": "https://x.example/"}))
+
+        assert stats["total_links"] == 9
+        assert stats["discarded_keywords"] == 4

@@ -1,4 +1,14 @@
-"""End-to-end processing pipeline: queue -> extract -> LLM -> normalized record."""
+"""End-to-end processing pipeline: queue -> extract -> prompt -> LLM -> normalize.
+
+Novidades do LLM Router (fase 5):
+  - Recuperação de respostas inválidas: 1 repair call listando os campos
+    errados e os valores aceitos; valida de novo.
+  - Nada é "aparentemente correto": campos irrecuperáveis ficam None e são
+    anotados em raw_json (validation_issues) para revisão humana — o registro
+    entra com status_validacao="pendente" como sempre.
+  - Se a norma (campo crítico) não vier nem com repair, o documento é
+    descartado (DocumentoIgnoradoError) em vez de inventar norma.
+"""
 
 from __future__ import annotations
 
@@ -10,12 +20,15 @@ from .extract import extract_from_file
 from .gateway import generate_structured
 from .normalizer import normalize
 from .prompt_builder import build_prompt
+from .schema import RegulatoryAnalysis
 
 QUEUE_PATH = Path(__file__).resolve().parent.parent / "data" / "queue.jsonl"
 
 # Texto mínimo para justificar uma chamada de LLM (páginas de navegação/404
 # extraem quase nada — descartar antes de gastar cota)
 MIN_TEXT_CHARS = 200
+
+MAX_REPAIR_CALLS = 1
 
 
 class DocumentoIgnoradoError(ValueError):
@@ -34,8 +47,14 @@ def process_record(record: dict[str, Any]) -> dict[str, Any]:
             f"texto extraído muito curto ({len(text.strip())} chars) — página sem conteúdo"
         )
     system_prompt, user_prompt = build_prompt(text)
+
+    # 1ª chamada
     raw = generate_structured(system_prompt, user_prompt)
-    analysis = normalize(raw)
+    analysis, issues = normalize(raw)
+
+    # Loop de recuperação: informa os campos errados e pede correção estruturada
+    if issues:
+        raw, analysis, issues = _repair_loop(raw, analysis, issues, system_prompt, user_prompt)
 
     if not (getattr(analysis, "norma", None) or "").strip():
         raise DocumentoIgnoradoError("LLM não identificou a norma do documento")
@@ -49,7 +68,60 @@ def process_record(record: dict[str, Any]) -> dict[str, Any]:
             "documento_hash": record.get("sha256", ""),
         }
     )
+    # Transparência: issues irrecuperáveis vão para revisão humana via raw_json
+    if issues:
+        result["validation_issues"] = [i.to_dict() for i in issues]
     return result
+
+
+def _repair_loop(
+    raw: dict[str, Any],
+    analysis: RegulatoryAnalysis,
+    issues: list,
+    system_prompt: str,
+    user_prompt: str,
+) -> tuple[dict[str, Any], RegulatoryAnalysis, list]:
+    """Tenta recuperar campos inválidos com até MAX_REPAIR_CALLS chamadas.
+
+    Estratégia:
+      1. Expõe os campos incorretos e os valores aceitos;
+      2. Repete o trecho do documento (mesmo user_prompt) para reancoragem;
+      3. Revalida com o normalizer;
+      4. Se ainda houver issues, devolve o resultado parcial (campos None)
+         + issues — chamador marca para revisão humana.
+    """
+    from core.config import logger
+
+    for repair_n in range(1, MAX_REPAIR_CALLS + 1):
+        issue_lines = "\n".join(
+            f"  - campo '{i.field}': você devolveu \"{i.received}\" ({i.reason})" for i in issues
+        )
+        repair_prompt = (
+            "Sua resposta anterior tinha campos inválidos. Corrija-os e devolva "
+            "NOVAMENTE o objeto JSON completo, mantendo os campos corretos:\n"
+            f"{issue_lines}\n\n"
+            "Regras: use APENAS os valores permitidos em cada campo; se a "
+            "informação não estiver no documento, use null. Não invente dados."
+        )
+        try:
+            raw_fixed = generate_structured(
+                system_prompt, f"{repair_prompt}\n\n--- Documento ---\n{user_prompt}"
+            )
+        except Exception as exc:
+            logger.warning("Repair call %d falhou: %s", repair_n, exc)
+            break
+
+        analysis_fixed, issues_fixed = normalize(raw_fixed)
+        if not issues_fixed:
+            logger.info("Repair call %d recuperou todos os campos inválidos", repair_n)
+            return raw_fixed, analysis_fixed, []
+        raw, analysis, issues = raw_fixed, analysis_fixed, issues_fixed
+
+    logger.warning(
+        "Resposta com %d campo(s) irrecuperável(is) — encaminhando para revisão humana",
+        len(issues),
+    )
+    return raw, analysis, issues
 
 
 def read_queue() -> list[dict[str, Any]]:

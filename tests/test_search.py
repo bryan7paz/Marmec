@@ -138,3 +138,68 @@ class TestNoMatch:
         data = resp.json()
         assert data["total"] == 0
         assert data["items"] == []
+
+
+class TestLikeEscaping:
+    """% e _ são texto, não curingas; termo vazio não pode trazer tudo."""
+
+    def test_percent_is_literal(self, client, seeded):
+        resp = client.get("/regs/", params={"q": "%"})
+        assert resp.json()["total"] == 0
+
+    def test_underscore_is_literal(self, client, seeded):
+        resp = client.get("/regs/", params={"q": "_"})
+        assert resp.json()["total"] == 0
+
+    def test_percent_inside_word_is_literal(self, client, seeded):
+        resp = client.get("/regs/", params={"q": "seg%uranca"})
+        assert resp.json()["total"] == 0
+
+    def test_empty_quoted_phrase_returns_nothing(self, client, seeded):
+        resp = client.get("/regs/", params={"q": '""'})
+        data = resp.json()
+        assert data["total"] == 0
+        assert data["items"] == []
+
+    def test_term_empty_after_normalization_returns_nothing(self, client, seeded):
+        # O travessão é removido pelo strip de acentos do SQLite e não pode
+        # virar "%" (que retornaria a tabela inteira).
+        resp = client.get("/regs/", params={"q": "\u2014"})
+        data = resp.json()
+        assert data["total"] == 0
+        assert data["items"] == []
+
+
+class TestDialectNormalization:
+    """Termo e coluna normalizados do mesmo jeito em SQLite e PostgreSQL."""
+
+    def test_like_pattern_escapes_wildcards(self):
+        from api.routes.regs import _like_pattern
+
+        assert _like_pattern("100%", "sqlite") == "%100\\%%"
+        assert _like_pattern("a_b", "postgresql") == "%a\\_b%"
+        assert _like_pattern("a\\b", "sqlite") == "%a\\\\b%"
+
+    def test_like_pattern_empty_after_normalization_is_none(self):
+        from api.routes.regs import _like_pattern
+
+        assert _like_pattern("—", "sqlite") is None  # removido pelo strip de acentos
+        assert _like_pattern("  ", "postgresql") is None
+
+    def test_term_normalized_like_column_in_both_dialects(self):
+        from api.routes.regs import _normalize_term
+
+        assert _normalize_term("SEGURANÇA", "postgresql") == "SEGURANCA"
+        assert _normalize_term("SEGURANÇA", "sqlite") == "SEGURANCA"
+
+    def test_filter_compiles_with_escape_on_both_dialects(self):
+        from api.models import RegulatoryAnalysis
+        from api.routes.regs import _search_filter
+        from sqlalchemy import select
+        from sqlalchemy.dialects import postgresql, sqlite
+
+        for dialect in (sqlite.dialect(), postgresql.dialect()):
+            stmt = select(RegulatoryAnalysis.id).where(_search_filter("seguranca", dialect.name))
+            sql = str(stmt.compile(dialect=dialect, compile_kwargs={"literal_binds": True}))
+            assert "LIKE" in sql.upper()
+            assert "ESCAPE" in sql.upper()

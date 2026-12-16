@@ -11,13 +11,9 @@ class SitemapSpider(BaseSpider):
     """Parses sitemap.xml or RSS/Atom feeds."""
 
     async def fetch_items(self) -> list[Item]:
-        import httpx
+        from crawler.downloader import fetch_text
 
-        headers = {"User-Agent": "regulatory-pipeline/1.0"}
-        async with httpx.AsyncClient(headers=headers, follow_redirects=True) as client:
-            resp = await client.get(self.url, timeout=60)
-            resp.raise_for_status()
-            content = resp.text
+        content = await fetch_text(self.url)
 
         items: list[Item] = []
         root = ET.fromstring(content)

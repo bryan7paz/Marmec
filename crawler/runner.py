@@ -66,11 +66,33 @@ def filter_by_period(
     return kept, stats
 
 
-def source_from_url(url: str) -> dict[str, Any]:
+def _split_fetch_result(
+    result: list[Item] | tuple[list[Item], dict[str, int]],
+) -> tuple[list[Item], dict[str, int]]:
+    """Normaliza o retorno de ``fetch_items``.
+
+    ``HtmlListSpider`` devolve ``(items, stats)``; os demais spiders devolvem
+    apenas ``items``. O runner aceita as duas formas para não quebrar a
+    fonte (ex.: IMODOCS/login) quando o contrato diverge.
+    """
+    if isinstance(result, tuple):
+        items, stats = result
+        return list(items), dict(stats)
+    items = list(result)
+    return items, {
+        "total_links": len(items),
+        "discarded_blacklist": 0,
+        "discarded_keywords": 0,
+        "kept": len(items),
+    }
+
+
+def source_from_url(url: str, follow_depth: int = 1) -> dict[str, Any]:
     """Build an ad-hoc source config from a user-pasted URL.
 
     The source id is the domain, so dedup ("seen") and the "Fonte"
-    filter work per analyzed domain.
+    filter work per analyzed domain. ``follow_depth=1`` segue os links de
+    seção quando a página é um hub (sem documentos próprios).
     """
     from urllib.parse import urlparse
 
@@ -80,6 +102,7 @@ def source_from_url(url: str) -> dict[str, Any]:
         "name": domain,
         "url": url,
         "type": "html_list",
+        "follow_depth": max(0, int(follow_depth)),
     }
 
 
@@ -97,7 +120,7 @@ async def run_source(
     source_id = source.get("id", "")
     spider = get_spider(source)
 
-    items, link_stats = await spider.fetch_items()
+    items, link_stats = _split_fetch_result(await spider.fetch_items())
 
     # Período ANTES do download/LLM: descarta o que está fora, mantém
     # links sem data visível

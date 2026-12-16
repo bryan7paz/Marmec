@@ -62,3 +62,72 @@ class TestGetEnv:
         from core.llm_providers import _get_env
 
         assert _get_env("LLMP_TEST_KEY", "dflt") == "dflt"
+
+
+class TestGeminiResponseSchema:
+    """O Gemini deve receber o schema do pipeline (campos + enums permitidos)."""
+
+    def test_schema_is_pipeline_model(self):
+        from core.llm.providers import structured_response_schema
+        from processor.schema import RegulatoryAnalysis
+
+        assert structured_response_schema() is RegulatoryAnalysis
+
+    def test_schema_has_fields_and_allowed_values(self):
+        from processor.schema import Aplicacao, Assunto, RegulatoryAnalysis, Status
+
+        schema = RegulatoryAnalysis.model_json_schema()
+        assert set(schema["properties"]) == set(RegulatoryAnalysis.model_fields)
+        defs = schema["$defs"]
+        assert defs["Assunto"]["enum"] == [e.value for e in Assunto]
+        assert defs["Aplicacao"]["enum"] == [e.value for e in Aplicacao]
+        assert defs["Status"]["enum"] == [e.value for e in Status]
+
+    def test_invoke_passes_response_schema(self, monkeypatch):
+        import sys
+        import types
+
+        from core.llm.providers import GeminiProvider
+        from processor.schema import RegulatoryAnalysis
+
+        captured: dict = {}
+
+        class FakeConfig:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        class FakeHttpOptions:
+            def __init__(self, **kwargs):
+                pass
+
+        class FakeResponse:
+            text = '{"norma": "X"}'
+            usage_metadata = None
+            candidates = []
+
+        class FakeModels:
+            def generate_content(self, **kwargs):
+                captured["_request"] = kwargs
+                return FakeResponse()
+
+        class FakeClient:
+            def __init__(self, api_key=None, **kwargs):
+                self.models = FakeModels()
+
+        fake_genai = types.ModuleType("google.genai")
+        fake_genai.types = types.SimpleNamespace(
+            GenerateContentConfig=FakeConfig, HttpOptions=FakeHttpOptions
+        )
+        fake_genai.Client = FakeClient
+        fake_google = types.ModuleType("google")
+        fake_google.genai = fake_genai
+
+        monkeypatch.setitem(sys.modules, "google", fake_google)
+        monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+        resp = GeminiProvider().invoke("sys", "usr", "gemini-x", "key", "", 10)
+
+        assert captured["response_schema"] is RegulatoryAnalysis
+        assert captured["response_mime_type"] == "application/json"
+        assert captured["_request"]["model"] == "gemini-x"
+        assert resp.text == '{"norma": "X"}'

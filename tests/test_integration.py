@@ -72,6 +72,72 @@ class TestSpiderRegistry:
         assert type(spider).__name__ == "HtmlListSpider"
 
 
+class TestImodocsSelectorCandidates:
+    def test_defaults_when_not_configured(self):
+        from crawler.spiders.adapters.imodocs import _selector_candidates
+
+        assert _selector_candidates(None, ["#a", "#b"]) == ["#a", "#b"]
+        assert _selector_candidates("  ", ["#a"]) == ["#a"]
+
+    def test_configured_selector_comes_first_without_duplicates(self):
+        from crawler.spiders.adapters.imodocs import _selector_candidates
+
+        assert _selector_candidates("#custom", ["#a", "#custom", "#a"]) == [
+            "#custom",
+            "#a",
+        ]
+
+
+class TestImodocsLoginStatus:
+    """Portal fora do ar não pode virar "campo de username não encontrado"."""
+
+    class _Response:
+        def __init__(self, status: int) -> None:
+            self.status = status
+
+    class _Page:
+        def __init__(self, status: int) -> None:
+            self._status = status
+            self.url = "https://webaccounts.imo.org/Login.aspx?App=IMODOCS"
+
+        async def goto(self, *args, **kwargs):
+            return TestImodocsLoginStatus._Response(self._status)
+
+    class _Browser:
+        def __init__(self, page) -> None:
+            self._page = page
+
+        async def __aenter__(self):
+            return self._page
+
+        async def __aexit__(self, *exc):
+            return False
+
+    def _run(self, monkeypatch, page):
+        import asyncio
+
+        import core.browser
+        import crawler.spiders.adapters.imodocs as imodocs
+
+        monkeypatch.setattr(
+            core.browser, "get_browser", lambda **kwargs: TestImodocsLoginStatus._Browser(page)
+        )
+        monkeypatch.setattr(
+            imodocs,
+            "load_env",
+            lambda: {"IMODOCS_USER": "u", "IMODOCS_PASSWORD": "p"},
+        )
+        return asyncio.run(
+            imodocs.ImodocsAdapter({"id": "imodocs", "url": "https://docs.imo.org"}).fetch_items()
+        )
+
+    def test_http_502_reports_portal_offline(self, monkeypatch):
+        import pytest
+
+        with pytest.raises(RuntimeError, match="HTTP 502"):
+            self._run(monkeypatch, self._Page(502))
+
+
 # ── 2. Storage ──────────────────────────────────────────────────────
 
 
@@ -144,19 +210,21 @@ class TestNormalizer:
     def test_normalize_valid(self):
         from processor.normalizer import normalize
 
-        result = normalize(SAMPLE_LLM_RESPONSE)
+        result, issues = normalize(SAMPLE_LLM_RESPONSE)
         assert result.assunto == "SEG"
         assert result.aplicacao == "D"
         assert result.status == "R"
+        assert issues == []
 
-    def test_normalize_np_preserves_action(self):
+    def test_normalize_np_clears_action(self):
         from processor.normalizer import normalize
 
         data = {**SAMPLE_LLM_RESPONSE, "aplicacao": "NP"}
-        result = normalize(data)
+        result, issues = normalize(data)
         assert result.aplicacao == "NP"
-        # NP preserves the action (it's up to the validator to decide)
-        assert result.acao_sugerida is not None
+        # Regra dura do prompt.yaml: NP implica acao_sugerida = null
+        assert result.acao_sugerida is None
+        assert issues == []
 
 
 # ── 5. Prompt builder ───────────────────────────────────────────────
@@ -238,3 +306,202 @@ class TestConfig:
             cfg = yaml.safe_load(f)
         assert "active" in cfg
         assert "providers" in cfg
+
+
+class TestImodocsCaptcha:
+    """Turnstile barra o login: mensagem precisa ser acionavel, nao "seletor"."""
+
+    class _Page:
+        url = "https://webaccounts.imo.org/Login.aspx?App=IMODOCS"
+        html = (
+            '<div id="turnstile-container">'
+            '<input type="hidden" name="cf-turnstile-response" id="cf-chl-widget-abc_response">'
+            "</div>"
+        )
+
+        async def goto(self, *args, **kwargs):
+            return TestImodocsLoginStatus._Response(200)
+
+        async def wait_for_selector(self, *args, **kwargs):
+            return None
+
+        async def fill(self, selector, value, timeout=None):
+            if "Username" not in selector:
+                raise RuntimeError("campo inexistente")
+
+        async def click(self, *args, **kwargs):
+            return None
+
+        async def wait_for_load_state(self, *args, **kwargs):
+            return None
+
+        async def query_selector_all(self, *args, **kwargs):
+            return []
+
+        async def content(self):
+            return self.html
+
+        async def title(self):
+            return "IMO Web Accounts"
+
+    def test_marker_detection(self):
+        from crawler.spiders.adapters.imodocs import _is_captcha_page
+
+        assert _is_captcha_page('<input name="cf-turnstile-response">')
+        assert _is_captcha_page('<div id="cf-chl-widget-x_response">')
+        assert not _is_captcha_page("<html><body>login normal</body></html>")
+        assert not _is_captcha_page("")
+
+    def test_password_step_reports_captcha(self, monkeypatch):
+        import asyncio
+
+        import core.browser
+        import crawler.spiders.adapters.imodocs as imodocs
+        import pytest
+
+        monkeypatch.setattr(
+            core.browser,
+            "get_browser",
+            lambda **kwargs: TestImodocsLoginStatus._Browser(TestImodocsCaptcha._Page()),
+        )
+        monkeypatch.setattr(
+            imodocs,
+            "load_env",
+            lambda: {"IMODOCS_USER": "u", "IMODOCS_PASSWORD": "p"},
+        )
+
+        with pytest.raises(RuntimeError, match="CAPTCHA"):
+            asyncio.run(
+                imodocs.ImodocsAdapter(
+                    {"id": "imodocs", "url": "https://docs.imo.org"}
+                ).fetch_items()
+            )
+
+
+class TestImodocsSession:
+    """Sessão salva (cookies) evita o login com CAPTCHA."""
+
+    def _adapter(self, state: str):
+        from crawler.spiders.adapters.imodocs import ImodocsAdapter
+
+        return ImodocsAdapter(
+            {
+                "id": "imodocs",
+                "url": "https://docs.imo.org",
+                "auth": {"storage_state": state},
+            }
+        )
+
+    def test_storage_state_path_priority(self):
+        from pathlib import Path
+
+        from crawler.spiders.adapters.imodocs import (
+            DEFAULT_STORAGE_STATE,
+            _storage_state_path,
+        )
+
+        assert _storage_state_path({}, {}) == Path(DEFAULT_STORAGE_STATE)
+        assert _storage_state_path({}, {"IMODOCS_STORAGE_STATE": "a.json"}) == Path("a.json")
+        assert _storage_state_path(
+            {"storage_state": "b.json"}, {"IMODOCS_STORAGE_STATE": "a.json"}
+        ) == Path("b.json")
+
+    def _patch(self, monkeypatch, tmp_path):
+        import core.browser
+        import crawler.spiders.adapters.imodocs as imodocs
+
+        calls: dict = {}
+
+        class _CM:
+            async def __aenter__(self):
+                return object()
+
+            async def __aexit__(self, *exc):
+                return False
+
+        def fake_get_browser(storage_state=None):
+            calls["storage_state"] = storage_state
+            return _CM()
+
+        monkeypatch.setattr(core.browser, "get_browser", fake_get_browser)
+        monkeypatch.setattr(
+            imodocs, "load_env", lambda: {"IMODOCS_USER": "u", "IMODOCS_PASSWORD": "p"}
+        )
+
+        async def no_login(self, *args, **kwargs):
+            calls["login"] = True
+
+        async def no_save(self, *args, **kwargs):
+            calls["save"] = True
+
+        monkeypatch.setattr(imodocs.ImodocsAdapter, "_login", no_login)
+        monkeypatch.setattr(imodocs.ImodocsAdapter, "_save_state", no_save)
+        return calls
+
+    def test_saved_session_skips_login(self, monkeypatch, tmp_path):
+        import asyncio
+
+        import crawler.spiders.adapters.imodocs as imodocs
+
+        state = tmp_path / "state.json"
+        state.write_text("{}", encoding="utf-8")
+        calls = self._patch(monkeypatch, tmp_path)
+
+        async def alive(self, page):
+            return True
+
+        async def collect(self, page):
+            return []
+
+        monkeypatch.setattr(imodocs.ImodocsAdapter, "_session_alive", alive)
+        monkeypatch.setattr(imodocs.ImodocsAdapter, "_collect", collect)
+
+        assert asyncio.run(self._adapter(str(state)).fetch_items()) == []
+        assert str(calls["storage_state"]) == str(state)
+        assert "login" not in calls
+
+    def test_expired_session_falls_back_to_login(self, monkeypatch, tmp_path):
+        import asyncio
+
+        import crawler.spiders.adapters.imodocs as imodocs
+
+        state = tmp_path / "state.json"
+        state.write_text("{}", encoding="utf-8")
+        calls = self._patch(monkeypatch, tmp_path)
+
+        async def dead(self, page):
+            return False
+
+        async def collect(self, page):
+            calls["collect"] = True
+            return []
+
+        monkeypatch.setattr(imodocs.ImodocsAdapter, "_session_alive", dead)
+        monkeypatch.setattr(imodocs.ImodocsAdapter, "_collect", collect)
+
+        asyncio.run(self._adapter(str(state)).fetch_items())
+        assert calls["login"] is True
+        assert "collect" in calls
+
+    def test_expired_session_login_error_propagates(self, monkeypatch, tmp_path):
+        import asyncio
+
+        import crawler.spiders.adapters.imodocs as imodocs
+        import pytest
+
+        state = tmp_path / "state.json"
+        state.write_text("{}", encoding="utf-8")
+        calls = self._patch(monkeypatch, tmp_path)
+
+        async def dead(self, page):
+            return False
+
+        async def broken_login(self, *args, **kwargs):
+            raise RuntimeError("CAPTCHA")
+
+        monkeypatch.setattr(imodocs.ImodocsAdapter, "_session_alive", dead)
+        monkeypatch.setattr(imodocs.ImodocsAdapter, "_login", broken_login)
+
+        with pytest.raises(RuntimeError, match="CAPTCHA"):
+            asyncio.run(self._adapter(str(state)).fetch_items())
+        assert "collect" not in calls

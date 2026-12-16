@@ -166,16 +166,19 @@ DATABASE_URL=postgresql+psycopg2://regulatory:sua_senha@localhost:5432/regulator
 
 ---
 
-### Provedores LLM
+### Provedores LLM (LLM Router)
 
-O sistema suporta **múltiplos provedores de IA** com fallback automático. Configure **pelo menos um** para usar o pipeline. Se nenhum estiver disponível, o sistema avisa em vez de travar.
+O sistema usa um **LLM Router centralizado** (`core/llm/`) com provedores
+independentes, retry com backoff exponencial, fallback configurável e
+telemetria por chamada. Configure **pelo menos um** provedor para usar o
+pipeline. Se nenhum estiver disponível, o sistema avisa em vez de travar.
 
 #### Provedores gratuitos
 
 | Provedor | Onde conseguir a chave | Custo | Observação |
 |----------|----------------------|-------|------------|
-| **Google Gemini** | https://aistudio.google.com → **Get API Key** | Grátis (nível gratuito) | Modelo recomendado: `gemini-3.8-flash` |
-| **NVIDIA NIM** | https://build.nvidia.com → **API → Generate API Key** | Grátis (nível gratuito) | Chave começa com `nvapi-` |
+| **Google Gemini** | https://aistudio.google.com → **Get API Key** | Grátis (nível gratuito) | Modelos validados neste projeto: `gemini-3.5-flash-lite` (recomendado — 100% no schema, ~2s/doc), `gemini-3.1-flash-lite` e `gemini-flash-lite-latest` (verifique a disponibilidade atual no AI Studio) |
+| **NVIDIA NIM** | https://build.nvidia.com → **API → Generate API Key** | Grátis (nível gratuito) | Chave começa com `nvapi-`; endpoint padrão `https://integrate.api.nvidia.com/v1` |
 | **Qualquer OpenAI-compatible** | Sua própria API (OpenAI, Groq, Together, etc.) | Varia | Use o campo **Endpoint** para qualquer URL compatível com OpenAI |
 
 #### Configurar chaves
@@ -190,40 +193,70 @@ OPENAI_API_KEY=sua_chave_aqui
 
 Ou pelo dashboard: **Configurações** → cole a chave → **Salvar Chaves**.
 
-#### Configurar provedor ativo
-
-Em `config/llm.yaml`:
+#### Configuração central (`config/llm.yaml`)
 
 ```yaml
-active: gemini                  # Provedor ativo
-fallback_chain:                 # Ordem de fallback (tenta o próximo se o primeiro falhar)
-  - gemini
+active: gemini                  # Provedor usado primeiro (o ativo vai sempre no topo da chain)
+fallback_chain:                 # Ordem de fallback (erros recuperáveis)
   - nvidia
+  - openai_compat
+max_retries: 3                  # Tentativas por provedor (backoff exponencial)
+timeout_seconds: 120            # Timeout de rede por chamada
+backoff_base: 2.0               # Base do backoff: base^(n-1) segundos
 providers:
   gemini:
     enabled: true
-    model: gemini-3.8-flash
+    model: gemini-3.5-flash-lite   # validado: 100% de acerto no schema, ~2s/doc
   nvidia:
     enabled: true
-    model: nvidia/nemotron-3-super-120b-a12b
+    model: thinkingmachines/inkling-2-mini   # fallback validado (5/5 docs, ~15s/doc)
+    endpoint: https://integrate.api.nvidia.com/v1
   openai_compat:
-    enabled: false              # Ative se quiser usar outro endpoint OpenAI-compatible
+    enabled: false              # Ative para qualquer endpoint OpenAI-compatible
     model: gpt-3.5-turbo
-    endpoint: https://api.openai.com/v1   # Endpoint dinâmico (opção 2)
+    endpoint: https://api.openai.com/v1
     env_key: OPENAI_API_KEY
 ```
 
-Ou pelo dashboard: **Provedores IA** → clique em **Ativar** no provedor desejado. Você também pode editar **Endpoint**, **Modelo** e **Habilitado** diretamente na tela de ativação.
+Ou pelo dashboard: **Provedores IA** → **Ativar** no provedor desejado. A
+ativação também aceita `fallback_chain` via API (`POST
+/pipeline/providers/{id}/activate`).
 
-#### Health check dos provedores
+#### Como o Router decide (retry × fallback × erro fatal)
 
-- `GET /pipeline/providers/health`: retorna se pelo menos um provedor está disponível
-- `POST /pipeline/providers/{id}/test`: testa a conexão com um provedor específico
+| Erro | Comportamento |
+|------|---------------|
+| 401/403 (chave inválida) | **Fatal** — sem retry; vai direto ao próximo da chain |
+| 404 (modelo inexistente/endpoint errado) | **Fatal** — sem retry |
+| 400 (requisição rejeitada) | **Fatal** — sem retry |
+| 429 (rate limit) | **Retry** (backoff exponencial) → depois fallback |
+| 408/500/502/503 (indisponível) | **Retry** → depois fallback |
+| Timeout | **Retry** → depois fallback |
+| Resposta vazia / JSON inválido | **Retry** → depois fallback |
+| Sem chave / sem modelo / desabilitado | Provedor **pulado** |
+
+Regras importantes:
+- Erros **fatais não geram retry** (não adianta repetir chave inválida).
+- **Retry nunca é infinito**: máximo `max_retries` tentativas por provedor.
+- Provedores desabilitados, sem chave ou sem modelo **não são chamados**.
+- O teste individual (`Testar` no dashboard) **não aciona fallback** — testa
+  exclusivamente o provedor escolhido.
+
+#### Health check e telemetria
+
+- `GET /pipeline/providers`: status + modelo + **última chamada** (ok/erro, duração, tentativas)
+- `GET /pipeline/providers/health`: há ao menos um provedor disponível?
+- `POST /pipeline/providers/{id}/test`: teste individual **sem fallback**, retorna duração e erro classificado
+- `GET /pipeline/llm/stats`: telemetria (chamadas recentes, agregados, **histórico de fallback**)
+- Histórico completo em `data/logs/llm_calls.jsonl` (sem segredos nem conteúdo de documentos)
 - Antes de iniciar qualquer análise (`/pipeline/run` ou `/pipeline/process`), o sistema verifica se há ao menos um provedor disponível. Se não houver, retorna erro claro em vez de travar.
 
 #### O que acontece se nenhum provedor estiver disponível?
 
-O sistema **não trava**. O `/pipeline/run` e `/pipeline/process` retornam erro informando que nenhum provedor LLM está configurado. Os documentos já baixados permanecem na fila e podem ser processados depois, assim que você configurar um provedor funcional.
+O sistema **não trava e não perde documentos**. O `/pipeline/run` e
+`/pipeline/process` retornam erro informando que nenhum provedor LLM está
+configurado. Os documentos já baixados **permanecem na fila** e são
+reprocessados automaticamente assim que um provedor voltar a funcionar.
 
 ---
 
@@ -251,6 +284,27 @@ IMODOCS_PASSWORD=sua_senha
 ```
 
 > O IMODOCS requer uma assinatura válida da IMO.
+
+O portal do IMO protege o login com **Cloudflare Turnstile** (CAPTCHA), que
+barra a automação. Nesse caso, autentique uma vez manualmente e salve a sessão:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\imodocs_login.py
+```
+
+O script abre um Chromium visível, espera você concluir o login e grava os
+cookies em `data/imodocs_state.json` (ignorado pelo git). A partir daí o
+`ImodocsAdapter` reusa a sessão e só volta a pedir login quando ela expira
+(o log avisa). Para usar outro arquivo, defina `IMODOCS_STORAGE_STATE`.
+
+#### Páginas "hub" (2 níveis)
+
+Quando a URL colada é só um índice de seções (ex.: `.../legislacao/portarias-1`,
+`amp.gob.pa/normatividad`), o sistema abre até 12 seções do mesmo site e extrai
+os documentos de dentro delas — apenas se a página inicial não trouxe nenhum
+documento, para não gastar análise à toa. Seções com erro são registradas em
+`section_errors` e não derrubam a fonte. O limite é configurável por fonte
+(`follow_depth`, padrão `1` para URLs coladas).
 
 ---
 
@@ -360,9 +414,14 @@ python process_queue.py
 
 ### Aba Provedores IA
 
-- **Status**: Quais provedores estão configurados
+- **Status**: Quais provedores estão configurados (chave presente, habilitado)
+- **Modelo ativo**: Provedor ativo + modelo em uso
+- **Última chamada**: resultado (OK/falhou), duração em ms, tentativas e erro truncado
+- **Testar**: teste de conexão individual por provedor — **sem fallback** (nunca mostra um provedor como funcional porque outro respondeu)
 - **Ativar**: Trocar o provedor ativo
-- **Fallback**: Ordem de fallback automático
+- **Fallback**: Ordem configurada em `config/llm.yaml` (`fallback_chain`)
+- **Histórico de fallback**: últimas chamadas que usaram a cadeia de fallback
+- **Telemetria completa**: `GET /pipeline/llm/stats` (chamadas recentes, agregados, tokens)
 
 ### Aba Configurações
 
@@ -397,10 +456,11 @@ python process_queue.py
 | `GET` | `/regs/sources` | Fontes distintas (filtro dinâmico) |
 | `GET` | `/pipeline/status` | Estado do pipeline |
 | `GET` | `/pipeline/stream` | SSE com progresso em tempo real |
-| `GET` | `/pipeline/providers` | Listar provedores LLM |
-| `POST` | `/pipeline/providers/{id}/activate` | Ativar provedor (aceita endpoint/model/enabled) |
-| `POST` | `/pipeline/providers/{id}/test` | Testar conexão com um provedor |
+| `GET` | `/pipeline/providers` | Listar provedores LLM (+ última chamada de cada) |
+| `POST` | `/pipeline/providers/{id}/activate` | Ativar provedor (aceita endpoint/model/enabled/fallback_chain) |
+| `POST` | `/pipeline/providers/{id}/test` | Testar conexão individual (sem fallback; retorna duração/erro classificado) |
 | `GET` | `/pipeline/providers/health` | Verificar se há pelo menos um provedor disponível |
+| `GET` | `/pipeline/llm/stats` | Telemetria do LLM Router (chamadas, agregados, fallback) |
 | `GET` | `/pipeline/settings` | Configurações atuais |
 | `POST` | `/pipeline/settings` | Salvar configurações |
 | `GET` | `/pipeline/notifications` | Histórico de notificações |
@@ -731,7 +791,19 @@ python -m pytest tests/ -v -m "not e2e and not slow"
 ### Rodar testes E2E
 
 ```bash
+# Requer servidor rodando na porta 8000
+python -m uvicorn api.main:app --port 8000 &
 python -m pytest tests/e2e/ -v -m e2e
+```
+
+### Rodar testes REAIS de provedores (consome cota)
+
+Os testes de conexão real com Gemini/NVIDIA ficam em `tests/real_api/` e são
+**separados** da suíte padrão. Só rodam explicitamente e só com credenciais
+configuradas (caso contrário são pulados — não falham):
+
+```bash
+pytest tests/real_api -m real_api -v
 ```
 
 ### Cobertura de código

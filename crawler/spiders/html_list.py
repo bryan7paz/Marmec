@@ -12,11 +12,16 @@ import re
 from datetime import date
 from urllib.parse import urljoin
 
+from core.config import logger
+
 from .base import BaseSpider, Item
 
 
 class HtmlListSpider(BaseSpider):
     """Loads a page and extracts candidate document links (pdf/html)."""
+
+    # Máximo de seções seguidas quando a página é só um hub de navegação
+    FOLLOW_MAX_SECTIONS = 12
 
     KEYWORDS = [
         # EN
@@ -52,6 +57,32 @@ class HtmlListSpider(BaseSpider):
         "fechar menu",
     ]
 
+    # Rótulos de ação que não identificam o documento (o nome está na linha)
+    GENERIC_LABELS = {
+        "download",
+        "download file",
+        "download pdf",
+        "download document",
+        "baixar",
+        "baixar pdf",
+        "baixar arquivo",
+        "arquivo",
+        "file",
+        "pdf",
+        "clique",
+        "clique aqui",
+        "click",
+        "click here",
+        "here",
+        "link",
+        "acesse",
+        "acessar",
+        "ver",
+        "visualizar",
+        "abrir",
+        "open",
+    }
+
     # ── Datas (nome do mês -> número, PT + EN, completo e abreviado) ──
     _MONTH_ALIASES = [
         ("jan", "janeiro", "january"),
@@ -75,15 +106,104 @@ class HtmlListSpider(BaseSpider):
         from core.browser import get_browser
 
         async with get_browser() as page:
-            await page.goto(self.url, wait_until="domcontentloaded", timeout=60000)
-            html = await page.content()
+            html = await self._load(page, self.url)
+            items, stats = self._extract_links(html)
+            if self._follow_depth() >= 1:
+                items, stats = await self._follow_sections(page, items, stats)
 
-        return self._extract_links(html)
+        return items, stats
 
-    def _extract_links(self, html: str) -> tuple[list[Item], dict[str, int]]:
+    async def _load(self, page, url: str) -> str:
+        """Abre ``url`` e devolve o HTML; HTTP >= 400 vira erro explícito."""
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        status = response.status if response is not None else None
+        if status is not None and status >= 400:
+            hint = " (possível bloqueio anti-bot/Cloudflare)" if status in (403, 429) else ""
+            raise RuntimeError(
+                f"HTTP {status} ao abrir {url}{hint} — "
+                "URL inválida, página removida ou acesso negado"
+            )
+        return await page.content()
+
+    def _follow_depth(self) -> int:
+        """Níveis extras de navegação (``follow_depth`` na fonte)."""
+        try:
+            return max(0, int(self.source.get("follow_depth") or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    def _is_section_url(self, url: str) -> bool:
+        """Link de seção: mesmo site, HTML e diferente da página atual."""
+        from urllib.parse import urlparse
+
+        target = urlparse(url)
+        base = urlparse(self.url)
+        same_site = target.netloc.lower().removeprefix("www.") == base.netloc.lower().removeprefix(
+            "www."
+        )
+        if not same_site or target.path.lower().endswith(".pdf"):
+            return False
+        return url.rstrip("/") != self.url.rstrip("/")
+
+    async def _follow_sections(
+        self,
+        page,
+        items: list[Item],
+        stats: dict[str, int],
+    ) -> tuple[list[Item], dict[str, int]]:
+        """Troca links de seção pelos documentos encontrados dentro deles.
+
+        Só expande quando a página não entregou nenhum documento (é um hub de
+        navegação, ex.: MTE/Panamá). Assim uma listagem que já funciona não
+        paga crawl extra.
+        """
+        sections = [i for i in items if self._is_section_url(i.url)]
+        documents = [i for i in items if not self._is_section_url(i.url)]
+        page_url = self.url.rstrip("/")
+        # O link para a própria página (breadcrumb) não é documento
+        documents = [i for i in documents if i.url.rstrip("/") != page_url]
+        if documents or not sections:
+            return items, stats
+
+        stats = {**stats, "followed_sections": 0, "section_errors": 0}
+        collected: dict[str, Item] = {}
+        for section in sections[: self.FOLLOW_MAX_SECTIONS]:
+            try:
+                html = await self._load(page, section.url)
+                sub_items, sub_stats = self._extract_links(html, base_url=section.url)
+            except Exception as exc:
+                stats["section_errors"] += 1
+                logger.warning("Seção ignorada %s: %s", section.url, exc)
+                continue
+
+            stats["followed_sections"] += 1
+            stats["total_links"] += sub_stats["total_links"]
+            stats["discarded_blacklist"] += sub_stats["discarded_blacklist"]
+            stats["discarded_keywords"] += sub_stats["discarded_keywords"]
+            for item in sub_items:
+                # Links de menu que voltam para a própria página (hub) não são documentos
+                if item.url.rstrip("/") == page_url:
+                    continue
+                if item.url not in collected:
+                    item.extra.setdefault("parent_url", section.url)
+                    collected[item.url] = item
+
+        stats["kept"] = len(collected)
+        logger.info(
+            "Seções seguidas: %d (erros: %d, documentos: %d)",
+            stats["followed_sections"],
+            stats["section_errors"],
+            len(collected),
+        )
+        return list(collected.values()), stats
+
+    def _extract_links(
+        self, html: str, base_url: str | None = None
+    ) -> tuple[list[Item], dict[str, int]]:
         from bs4 import BeautifulSoup
 
         soup = BeautifulSoup(html, "html.parser")
+        base = base_url or self.url
         scope_selector = self.source.get("selector")
         root = soup
         if scope_selector:
@@ -107,7 +227,7 @@ class HtmlListSpider(BaseSpider):
             if href.startswith(("#", "javascript:", "mailto:")):
                 continue
             text = a.get_text(" ", strip=True) or ""
-            full_url = urljoin(self.url, href)
+            full_url = urljoin(base, href)
 
             if not text or full_url in seen:
                 continue
@@ -127,13 +247,44 @@ class HtmlListSpider(BaseSpider):
             stats["kept"] += 1
             items.append(
                 Item(
-                    title=text,
+                    title=self._anchor_title(a, text),
                     url=full_url,
                     published_date=self._extract_date(a, text, full_url),
                     source_id=self.source_id,
                 )
             )
         return items, stats
+
+    # ── Título do item ──────────────────────────────────────────────
+
+    @classmethod
+    def _is_generic_label(cls, text: str) -> bool:
+        """``True`` para rótulos de ação (``DOWNLOAD FILE``, ``Baixar``)."""
+        cleaned = re.sub(r"[^\wÀ-ÿ ]+", " ", text or "").lower()
+        return " ".join(cleaned.split()) in cls.GENERIC_LABELS
+
+    def _anchor_title(self, anchor, text: str) -> str:
+        """Nome do documento, usando a linha quando o link é ``Baixar``.
+
+        Portais de tabela (ex.: IACS) põem o nome na primeira célula e o link
+        só com "download file"; nesse caso o título vem do contexto da linha,
+        sem o rótulo do link.
+        """
+        if not self._is_generic_label(text):
+            return text
+
+        parent = anchor.find_parent(["tr", "li", "article", "div"])
+        if parent is None:
+            return text
+        ctx = " ".join(parent.get_text(" ", strip=True).split())
+        if not ctx or len(ctx) > 500:  # contexto grande = página inteira
+            return text
+
+        label = " ".join((text or "").split())
+        if label and label in ctx:
+            ctx = ctx.replace(label, " ", 1)
+        title = " ".join(ctx.split()).strip(" .-\u2013\u2014|\u00b7")
+        return title if len(title) >= 6 else text
 
     # ── Date extraction ─────────────────────────────────────────────
 

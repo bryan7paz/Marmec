@@ -1,15 +1,20 @@
 active: gemini
+backoff_base: 2.0
 fallback_chain:
-- gemini
+- nvidia
+- openai_compat
+max_retries: 3
 providers:
   gemini:
     enabled: true
-    model: gemini-3.5-flash
+    model: gemini-3.5-flash-lite
   nvidia:
-    enabled: false
-    model: nvidia/nemotron-3-super-120b-a12b
+    enabled: true
+    endpoint: https://integrate.api.nvidia.com/v1
+    model: thinkingmachines/inkling-2-mini
   openai_compat:
     base_url: https://api.openai.com/v1
     enabled: false
     env_key: OPENAI_API_KEY
     model: gpt-3.5-turbo
+timeout_seconds: 120
