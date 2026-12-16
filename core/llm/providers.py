@@ -26,6 +26,10 @@ from .errors import (
 
 DEFAULT_TIMEOUT = 120.0
 
+# Sentinela: usa o schema do pipeline (RegulatoryAnalysis). ``None`` desativa o
+# schema (teste de conexão do provedor, que espera apenas {"ok": true}).
+_DEFAULT_RESPONSE_SCHEMA: Any = object()
+
 
 @dataclass
 class LLMResponse:
@@ -78,10 +82,20 @@ class BaseProvider:
         api_key: str,
         base_url: str = "",
         timeout: float = DEFAULT_TIMEOUT,
+        *,
+        response_schema: Any = _DEFAULT_RESPONSE_SCHEMA,
     ) -> LLMResponse:
         """Executa a chamada. Erros sempre tipados (LLMError)."""
         try:
-            return self.invoke(system_prompt, user_prompt, model, api_key, base_url, timeout)
+            return self.invoke(
+                system_prompt,
+                user_prompt,
+                model,
+                api_key,
+                base_url,
+                timeout,
+                response_schema=response_schema,
+            )
         except Exception as exc:
             raise classify_exception(exc, provider=self.id, model=model) from exc
 
@@ -93,6 +107,8 @@ class BaseProvider:
         api_key: str,
         base_url: str,
         timeout: float,
+        *,
+        response_schema: Any = _DEFAULT_RESPONSE_SCHEMA,
     ) -> LLMResponse:
         raise NotImplementedError
 
@@ -127,12 +143,19 @@ class GeminiProvider(BaseProvider):
         api_key: str,
         base_url: str = "",
         timeout: float = DEFAULT_TIMEOUT,
+        *,
+        response_schema: Any = _DEFAULT_RESPONSE_SCHEMA,
     ) -> LLMResponse:
         import importlib
         import sys
         import time
 
         start = time.perf_counter()
+        schema = (
+            structured_response_schema()
+            if response_schema is _DEFAULT_RESPONSE_SCHEMA
+            else response_schema
+        )
 
         # Import robusto: contorna conflito de namespace entre "google"
         # (google-auth/api-core) e o submódulo "google.genai" (google-genai).
@@ -157,7 +180,7 @@ class GeminiProvider(BaseProvider):
                 system_instruction=system_prompt,
                 temperature=0.0,
                 response_mime_type="application/json",
-                response_schema=structured_response_schema(),
+                response_schema=schema,
                 http_options=types.HttpOptions(timeout=int(timeout * 1000)),
             ),
         )
@@ -208,6 +231,8 @@ class OpenAICompatProvider(BaseProvider):
         api_key: str,
         base_url: str = "",
         timeout: float = DEFAULT_TIMEOUT,
+        *,
+        response_schema: Any = _DEFAULT_RESPONSE_SCHEMA,
     ) -> LLMResponse:
         import time
 

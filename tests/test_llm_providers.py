@@ -131,3 +131,57 @@ class TestGeminiResponseSchema:
         assert captured["response_mime_type"] == "application/json"
         assert captured["_request"]["model"] == "gemini-x"
         assert resp.text == '{"norma": "X"}'
+
+    def test_invoke_test_mode_without_response_schema(self, monkeypatch):
+        """Teste de conexão: schema None (não força RegulatoryAnalysis)."""
+        import sys
+        import types
+
+        from core.llm.providers import GeminiProvider
+
+        captured: dict = {}
+
+        class FakeConfig:
+            def __init__(self, **kwargs):
+                captured.update(kwargs)
+
+        class FakeHttpOptions:
+            def __init__(self, **kwargs):
+                pass
+
+        class FakeResponse:
+            text = '{"ok": true}'
+            usage_metadata = None
+            candidates = []
+
+        class FakeModels:
+            def generate_content(self, **kwargs):
+                return FakeResponse()
+
+        class FakeClient:
+            def __init__(self, api_key=None, **kwargs):
+                self.models = FakeModels()
+
+        fake_genai = types.ModuleType("google.genai")
+        fake_genai.types = types.SimpleNamespace(
+            GenerateContentConfig=FakeConfig, HttpOptions=FakeHttpOptions
+        )
+        fake_genai.Client = FakeClient
+        fake_google = types.ModuleType("google")
+        fake_google.genai = fake_genai
+        monkeypatch.setitem(sys.modules, "google", fake_google)
+        monkeypatch.setitem(sys.modules, "google.genai", fake_genai)
+
+        resp = GeminiProvider().invoke(
+            "Responda apenas com JSON válido: {\"ok\": true}",
+            "teste de conexão",
+            "gemini-x",
+            "key",
+            "",
+            10,
+            response_schema=None,
+        )
+
+        assert captured["response_schema"] is None
+        assert captured["response_mime_type"] == "application/json"
+        assert resp.text == '{"ok": true}'
