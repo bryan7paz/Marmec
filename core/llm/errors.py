@@ -172,6 +172,13 @@ def classify_exception(
     name = type(exc).__name__.lower()
     msg = str(exc)
 
+    # Código HTTP estruturado do SDK (openai/httpx: status_code; google-genai: code).
+    # É mais confiável do que procurar números na mensagem.
+    for attr in ("status_code", "code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int) and not isinstance(value, bool) and 400 <= value <= 599:
+            return error_from_status(value, msg, provider=provider, model=model)
+
     # Timeout (httpx, openai, google-genai e genéricos)
     timeout_markers = ("timeout", "timed out", "deadline", "readtimeout", "connecttimeout")
     if any(m in name for m in ("timeout",)) or any(m in msg.lower() for m in timeout_markers):
@@ -184,7 +191,13 @@ def classify_exception(
     # Status HTTP embutido na mensagem (ex.: "404 NOT_FOUND", "503 UNAVAILABLE")
     import re
 
-    m = re.search(r"\b(4\d\d|5\d\d)\b", msg)
+    # Só vale número HTTP no começo da mensagem ou depois de "http/status/code/error";
+    # antes qualquer "450 tokens" ou "coluna 512" virava erro 4xx/5xx.
+    m = re.search(
+        r"(?:^|\bhttp(?:/\d(?:\.\d)?)?\s*|\b(?:status|code|error)\b\W{0,3})(4\d\d|5\d\d)\b",
+        msg,
+        re.IGNORECASE,
+    )
     if m:
         return error_from_status(int(m.group(1)), msg, provider=provider, model=model)
 

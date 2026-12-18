@@ -50,6 +50,8 @@ class PipelineState:
             self.processed = 0
             self.total = 0
             self.errors = []
+            self.docs_persisted = 0  # não herdar contagens da execução anterior
+            self.crawl_stats = None
             self.started_at = datetime.now(UTC)
             self._notify()
 

@@ -14,6 +14,7 @@ Características garantidas por contrato:
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, get_args
@@ -43,12 +44,34 @@ class LLMResponse:
     raw: Any = field(default=None, repr=False)
 
 
+def _extract_json_object(raw: str) -> dict[str, Any] | None:
+    """Primeiro objeto JSON (dict) embutido em ``raw``; None se não houver."""
+    decoder = json.JSONDecoder()
+    tentativas = 0
+    for idx, ch in enumerate(raw):
+        if ch != "{":
+            continue
+        tentativas += 1
+        if tentativas > 20:  # evita custo quadrático em textos enormes
+            break
+        try:
+            obj, _ = decoder.raw_decode(raw[idx:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
 def parse_json_text(text: str) -> dict[str, Any]:
     """Remove cercas de código e faz parse do JSON.
 
     Levanta InvalidJSONError (recuperável) quando não parseável.
     """
     raw = (text or "").strip()
+    # Modelos de raciocínio (ex.: NVIDIA/DeepSeek-like) podem emitir o "pensamento"
+    # antes do JSON: <think>...</think>.
+    raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL | re.IGNORECASE).strip()
     if not raw:
         raise EmptyResponseError("resposta vazia do modelo")
     # Cercas de código (```json ... ```) que alguns modelos adicionam
@@ -60,7 +83,11 @@ def parse_json_text(text: str) -> dict[str, Any]:
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise InvalidJSONError(f"JSON inválido na resposta: {exc}") from exc
+        # Texto antes/depois do JSON ("Aqui está o resultado: {...}"): tenta
+        # extrair o primeiro objeto válido antes de gastar uma nova chamada.
+        data = _extract_json_object(raw)
+        if data is None:
+            raise InvalidJSONError(f"JSON inválido na resposta: {exc}") from exc
     if not isinstance(data, dict):
         raise InvalidJSONError(f"JSON esperado era um objeto, recebido: {type(data).__name__}")
     return data

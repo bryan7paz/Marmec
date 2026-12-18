@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlparse
+
+from core.config import logger
+from core.fsutil import atomic_write_text
 
 BASE_DIR = Path(__file__).resolve().parent
 STATE_DIR = BASE_DIR / "state"
@@ -33,15 +37,21 @@ def load_seen(source_id: str) -> set[str]:
     path = _state_path(source_id)
     if not path.exists():
         return set()
-    data = json.loads(path.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        # Estado corrompido não pode impedir a coleta: guarda uma cópia e
+        # recomeça (pior caso: baixa de novo; a fila deduplica por hash).
+        logger.warning("Estado '%s' ilegível (%s) — recomeçando do zero", path.name, exc)
+        with contextlib.suppress(OSError):
+            path.replace(path.with_suffix(".corrompido.json"))
+        return set()
     return set(data.get("seen", []))
 
 
 def save_seen(source_id: str, seen: set[str]) -> None:
     _ensure_dirs()
-    _state_path(source_id).write_text(
-        json.dumps({"seen": sorted(seen)}, indent=2), encoding="utf-8"
-    )
+    atomic_write_text(_state_path(source_id), json.dumps({"seen": sorted(seen)}, indent=2))
 
 
 def item_hash(item: dict[str, Any]) -> str:

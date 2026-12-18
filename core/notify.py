@@ -133,7 +133,7 @@ def clear_notifications() -> int:
     """Clear notification log. Returns number of entries removed."""
     log_file = LOG_DIR / "notifications.jsonl"
     if log_file.exists():
-        count = sum(1 for _ in log_file.open())
+        count = sum(1 for _ in log_file.open(encoding="utf-8"))
         log_file.unlink()
         return count
     return 0

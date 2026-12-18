@@ -6,6 +6,7 @@ import asyncio
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urljoin, urlparse
 
 from core.config import load_env, logger
@@ -400,7 +401,16 @@ async def _download_html(url: str) -> bytes:
 
     validate_public_url(url)
     async with get_browser() as page:
-        await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        status = getattr(response, "status", None)
+        if isinstance(status, int) and status >= 400:
+            # Página de erro (404, bloqueio/Cloudflare...) não é documento:
+            # antes era salva, enfileirada e enviada à IA gastando cota.
+            headers = getattr(response, "headers", None)
+            fake = SimpleNamespace(
+                status_code=status, headers=headers if isinstance(headers, dict) else {}
+            )
+            raise _status_error(url, fake)
         final_url = getattr(page, "url", "") or ""
         if final_url and final_url != "about:blank":
             validate_public_url(final_url)  # redirect final também precisa ser público

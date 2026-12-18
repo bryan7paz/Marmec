@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import shutil
 import threading
@@ -19,6 +20,10 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 router = APIRouter(prefix="/pipeline", tags=["pipeline"])
+
+# Torna atômico o "verifica se está rodando + inicia" (duas requisições
+# simultâneas não iniciam dois pipelines).
+_START_LOCK = threading.Lock()
 
 
 class AnalyzeRequest(BaseModel):
@@ -54,7 +59,6 @@ def _analyze_background(body: AnalyzeRequest) -> None:
     """Execute crawl (one URL, period-filtered) + process in a background thread."""
     from core.notify import notify_new_documents, notify_pipeline_complete, notify_pipeline_error
 
-    pipeline_state.start()
     start_time = time.time()
 
     try:
@@ -106,6 +110,8 @@ def _analyze_background(body: AnalyzeRequest) -> None:
                 )
             if stats.get("discarded_blacklist"):
                 reason_parts.append(f"{stats['discarded_blacklist']} links de navegação")
+            if stats.get("download_failed"):
+                reason_parts.append(f"{stats['download_failed']} download(s) falharam (veja o log)")
             if stats.get("total_links", 0) == 0:
                 reason_parts.append("nenhum link encontrado na página")
             reason = "; ".join(reason_parts) if reason_parts else "página sem links candidatos"
@@ -118,7 +124,7 @@ def _analyze_background(body: AnalyzeRequest) -> None:
             )
             return
 
-        # â”€â”€ Process â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+        # -- Process --
         _process_only(df, dt)
 
         duration = time.time() - start_time
@@ -140,7 +146,6 @@ def _process_only_background() -> None:
     """Execute only queue processing (no crawl) in a background thread."""
     from core.notify import notify_pipeline_complete, notify_pipeline_error
 
-    pipeline_state.start()
     start_time = time.time()
 
     try:
@@ -155,6 +160,9 @@ def _process_only_background() -> None:
     except Exception as exc:
         logger.error("Processamento falhou: %s", exc)
         pipeline_state.add_error(str(exc))
+        # Sem isto o estado ficava "em execução" para sempre e novas análises
+        # eram recusadas até reiniciar a aplicação.
+        pipeline_state.finish(ok=False)
         notify_pipeline_error(str(exc))
 
 
@@ -166,18 +174,22 @@ def _process_only(date_from: date | None = None, date_to: date | None = None) ->
     """
     from process_queue import process_queue
 
-    pipeline_state.update(step="processing", current="Processando fila com Gemini...")
+    pipeline_state.update(step="processing", current="Processando fila com a IA...")
     saved = process_queue(
         date_from.isoformat() if date_from else None,
         date_to.isoformat() if date_to else None,
     )
 
+    # Erros registrados durante a fila (ex.: provedor mal configurado, falha de
+    # banco) não podem terminar como "sucesso" silencioso.
+    had_errors = bool(pipeline_state.snapshot().get("errors"))
+    suffix = " — com erros (veja os detalhes)" if had_errors else ""
     pipeline_state.update(
         step="done",
-        current=f"{saved} registro(s) persistido(s)",
+        current=f"{saved} registro(s) persistido(s){suffix}",
         docs_persisted=saved,
     )
-    pipeline_state.finish(ok=True)
+    pipeline_state.finish(ok=not had_errors)
 
 
 @router.post("/run")
@@ -213,8 +225,12 @@ def run_pipeline(body: AnalyzeRequest):
             "error": "Nenhum provedor LLM disponível. Configure pelo menos um provedor com chave e modelo em Configurações > Provedores IA.",
         }
 
-    thread = threading.Thread(target=_analyze_background, args=(body,), daemon=True)
-    thread.start()
+    with _START_LOCK:
+        if pipeline_state.running:
+            return {"ok": False, "error": "Pipeline já está em execução"}
+        pipeline_state.start()
+        thread = threading.Thread(target=_analyze_background, args=(body,), daemon=True)
+        thread.start()
     return {"ok": True, "message": "Análise iniciada"}
 
 
@@ -284,8 +300,12 @@ def process_only():
             "error": "Nenhum provedor LLM disponível. Configure pelo menos um provedor com chave e modelo em Configurações > Provedores IA.",
         }
 
-    thread = threading.Thread(target=_process_only_background, daemon=True)
-    thread.start()
+    with _START_LOCK:
+        if pipeline_state.running:
+            return {"ok": False, "error": "Pipeline já está em execução"}
+        pipeline_state.start()
+        thread = threading.Thread(target=_process_only_background, daemon=True)
+        thread.start()
     return {"ok": True, "message": "Processamento da fila iniciado"}
 
 
@@ -318,7 +338,9 @@ async def pipeline_stream():
 
             while True:
                 # Wait for state change or timeout (1s keepalive)
-                evt.wait(timeout=1.0)
+                # threading.Event.wait bloqueia: em coroutine precisa ir para uma
+                # thread, senão trava o event loop (e a API toda) por até 1s.
+                await asyncio.to_thread(evt.wait, 1.0)
                 evt.clear()
 
                 snap = pipeline_state.snapshot()
@@ -341,7 +363,7 @@ async def pipeline_stream():
     )
 
 
-# â”€â”€ LLM Providers â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# -- LLM Providers --
 
 
 @router.get("/providers")
@@ -429,7 +451,7 @@ def activate_provider(
     }
 
 
-# â”€â”€ Settings (API keys) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# -- Settings (API keys) --
 
 SECRETS_PATH = Path(__file__).resolve().parent.parent.parent / "config" / "secrets.env"
 
@@ -529,7 +551,7 @@ def save_settings(body: dict[str, str]):
     return {"ok": True, "saved": list(to_save.keys())}
 
 
-# â”€â”€ Notifications â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# -- Notifications --
 
 
 @router.get("/notifications")
@@ -549,7 +571,7 @@ def clear_notifications():
     return {"ok": True, "cleared": count}
 
 
-# â”€â”€ Downloads â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
+# -- Downloads --
 
 
 def _downloads_stats() -> tuple[int, int]:

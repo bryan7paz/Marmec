@@ -147,6 +147,7 @@ async def run_source(
     seen = storage.load_seen(source_id)
     new_records: list[dict[str, Any]] = []
     new_hashes: set[str] = set(seen)
+    download_failed = 0
 
     for it in items:
         d = it.to_dict()
@@ -158,12 +159,15 @@ async def run_source(
             content = await download(it.url)
         except Exception as exc:
             logger.warning("Download falhou %s: %s", it.url, exc)
+            download_failed += 1
             continue
         record = storage.enqueue(d, content)
         if record:
             new_records.append(record)
             new_hashes.add(h)
 
+    # Sem isto, "0 documentos" por falha de download parecia "sem novidades".
+    stats["download_failed"] = download_failed
     storage.save_seen(source_id, new_hashes)
     return new_records, stats
 
@@ -200,5 +204,5 @@ if __name__ == "__main__":
         raise SystemExit(1)
     df = date.fromisoformat(sys.argv[2]) if len(sys.argv) > 2 else None
     dt = date.fromisoformat(sys.argv[3]) if len(sys.argv) > 3 else None
-    records = run(sys.argv[1], df, dt)
+    records, _stats = run(sys.argv[1], df, dt)
     logger.info("Total de documentos novos: %d", len(records))

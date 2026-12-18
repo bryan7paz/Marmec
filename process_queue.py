@@ -9,12 +9,13 @@ Can be run standalone or imported as a module.
 from __future__ import annotations
 
 import json
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 from api import models, persistence
 from api.database import Base, SessionLocal, engine
 from core.config import logger
+from core.fsutil import atomic_write_text
 from core.llm.errors import (
     LLMError,
     ProviderAuthError,
@@ -25,6 +26,7 @@ from core.llm.errors import (
 from core.pipeline_state import pipeline_state
 from processor import pipeline
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 
 QUEUE_PATH = Path(__file__).resolve().parent / "data" / "queue.jsonl"
 
@@ -46,6 +48,30 @@ def _to_iso(value: str | None) -> date | None:
         return date.fromisoformat(str(value)[:10])
     except ValueError:
         return None
+
+
+def _log_rejected(record: dict, reason: str) -> None:
+    """Registra em ``data/rejected.jsonl`` o documento descartado por qualidade.
+
+    Sem isso, um PDF escaneado (sem texto) ou uma página sem norma some da fila
+    sem deixar rastro; com o registro, a equipe consegue revisar e reprocessar
+    manualmente (ex.: OCR ou upload manual).
+    """
+    entry = {
+        "timestamp": datetime.now(UTC).isoformat(timespec="seconds"),
+        "sha256": record.get("sha256", ""),
+        "title": record.get("title", ""),
+        "url": record.get("url", ""),
+        "source_id": record.get("source_id", ""),
+        "local_path": record.get("local_path", ""),
+        "reason": reason,
+    }
+    try:
+        path = QUEUE_PATH.parent / "rejected.jsonl"
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        logger.warning("Não foi possível registrar documento rejeitado: %s", exc)
 
 
 def process_queue(
@@ -78,12 +104,16 @@ def process_queue(
     for record in records:
         sha = record.get("sha256", "")
         if sha in existing:
+            # Já está no banco: sai da fila (antes ficava para sempre, inflando
+            # o contador de pendentes a cada execução).
+            processed_hashes.append(sha)
             continue
         try:
             raw = pipeline.process_record(record)
         except pipeline.DocumentoIgnoradoError as exc:
             # Qualidade ruim (sem texto / sem norma): descarta da fila
             logger.warning("Descartando %s: %s", record.get("title"), exc)
+            _log_rejected(record, str(exc))
             processed_hashes.append(sha)
             continue
         except FATAL_PROVIDER_ERRORS as exc:
@@ -128,14 +158,30 @@ def process_queue(
                 processed_hashes.append(sha)
                 filtered_out += 1
                 continue
+        persisted = False
         db = SessionLocal()
         try:
             db.add(row)
             db.commit()
+            persisted = True
+        except IntegrityError:
+            db.rollback()
+            logger.info("Documento já persistido (duplicado): %s", record.get("title"))
+        except Exception as exc:
+            # Falha de banco em UM documento não pode derrubar a fila inteira:
+            # mantém o item na fila e segue com os próximos.
+            db.rollback()
+            msg = f"Falha ao gravar '{record.get('title')}' no banco: {str(exc)[:200]}"
+            logger.error(msg)
+            pipeline_state.add_error(msg)
+            continue
         finally:
             db.close()
-        processed += 1
+        existing.add(sha)  # evita gravar de novo se o mesmo hash aparecer outra vez
         processed_hashes.append(sha)
+        if not persisted:
+            continue
+        processed += 1
         logger.info(
             "[ok] %s | %s/%s",
             raw.get("norma") or record.get("title"),
@@ -158,18 +204,23 @@ def process_queue(
 
 def _compact_queue(processed_hashes: list[str]) -> None:
     """Remove processed entries from queue.jsonl."""
+    # utf-8 explícito: no Windows o padrão é cp1252 e corromperia títulos com
+    # acento. A gravação é atômica para a fila nunca ficar truncada.
     with open(QUEUE_PATH, encoding="utf-8") as f:
         all_lines = [line.strip() for line in f if line.strip()]
 
+    done = set(processed_hashes)
     remaining = []
     for line in all_lines:
-        entry = json.loads(line)
-        if entry.get("sha256", "") not in processed_hashes:
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            remaining.append(line)  # linha ilegível: preserva para inspeção
+            continue
+        if entry.get("sha256", "") not in done:
             remaining.append(line)
 
-    with open(QUEUE_PATH, "w", encoding="utf-8") as f:
-        for line in remaining:
-            f.write(line + "\n")
+    atomic_write_text(QUEUE_PATH, "".join(line + "\n" for line in remaining))
 
     logger.info("Fila compactada: %d -> %d entradas", len(all_lines), len(remaining))
 
