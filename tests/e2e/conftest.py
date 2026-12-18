@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
+# Disable rate limiting for tests BEFORE any app imports
+import os
 import sys
 from pathlib import Path
 
 import pytest
-
-# Disable rate limiting for tests BEFORE any app imports
-import os
 
 os.environ["RATE_LIMIT_DISABLED"] = "true"
 
