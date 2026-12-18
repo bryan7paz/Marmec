@@ -9,6 +9,7 @@ import pytest
 
 # Disable rate limiting for tests BEFORE any app imports
 import os
+
 os.environ["RATE_LIMIT_DISABLED"] = "true"
 
 # Ensure project root is on sys.path

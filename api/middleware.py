@@ -227,6 +227,7 @@ class RateLimiter:
     ):
         # Allow override via env vars (useful for tests)
         import os
+
         self.rpm = requests_per_minute or int(os.getenv("RATE_LIMIT_RPM", "60"))
         self.rph = requests_per_hour or int(os.getenv("RATE_LIMIT_RPH", "1000"))
         self._minute_windows: dict[str, list[float]] = defaultdict(list)
@@ -291,6 +292,7 @@ class RateLimiter:
         """Check rate limit. Raises 429 if exceeded."""
         # Allow disabling rate limiting via env var (for tests)
         import os
+
         if os.getenv("RATE_LIMIT_DISABLED", "").lower() in {"1", "true", "yes"}:
             return
 
