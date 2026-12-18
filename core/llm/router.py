@@ -325,21 +325,24 @@ class LLMRouter:
                 resolved.api_key,
                 resolved.base_url,
                 resolved.timeout,
+                response_schema=None,  # teste NÃO usa o schema do pipeline
             )
             data = parse_json_text(resp.text)
+            ok = data.get("ok") is True
             duration = round(telemetry.elapsed_ms(started))
             telemetry.record_call(
                 provider=provider_id,
                 model=resolved.model,
                 duration_ms=duration,
                 attempts=1,
-                ok=True,
+                ok=ok,
+                error=None if ok else 'resposta de teste não retornou {"ok": true}',
                 tokens_in=resp.tokens_in,
                 tokens_out=resp.tokens_out,
                 json_valid=True,
             )
-            return {
-                "ok": bool(data.get("ok", True)),
+            result = {
+                "ok": ok,
                 "provider": provider_id,
                 "model": resolved.model,
                 "endpoint": resolved.base_url,
@@ -347,6 +350,9 @@ class LLMRouter:
                 "tokens_in": resp.tokens_in,
                 "tokens_out": resp.tokens_out,
             }
+            if not ok:
+                result["error"] = 'resposta de teste não retornou {"ok": true}'
+            return result
         except LLMError as exc:
             duration = round(telemetry.elapsed_ms(started))
             telemetry.record_call(

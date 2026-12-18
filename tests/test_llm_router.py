@@ -57,8 +57,9 @@ class FakeProvider:
         self.script = list(script)
         self.calls: list[tuple] = []
 
-    def call(self, system, user, model, api_key, base_url="", timeout=120.0):
+    def call(self, system, user, model, api_key, base_url="", timeout=120.0, **kwargs):
         self.calls.append((model, api_key, base_url, timeout))
+        self.last_kwargs = kwargs
         # Consome o script; quando esgota, repete o último item (o "erro
         # persiste", como na realidade — retries esbarram no mesmo problema).
         step = self.script.pop(0) if len(self.script) > 1 else self.script[0]
@@ -121,6 +122,7 @@ def make_router(provider_script, chain_cfg=None, active="gemini"):
     r.sleep_fn = no_sleep
 
     registry = {"gemini": FakeGemini, "nvidia": FakeNvidia}
+    instances: dict[str, FakeProvider] = {}
 
     def resolve(pid, cfg=None):
         cfg = cfg or load_config()
@@ -140,7 +142,9 @@ def make_router(provider_script, chain_cfg=None, active="gemini"):
             raise ProviderConfigError(
                 f"Modelo não configurado para {pid}", provider=pid, model=model
             )
-        inner = cls(provider_script.get(pid, []))
+        if pid not in instances:
+            instances[pid] = cls(provider_script.get(pid, []))
+        inner = instances[pid]
         return SimpleNamespace(
             id=pid,
             cls=BoundProviderCls(inner),
@@ -196,11 +200,35 @@ class TestProviderSelection:
         assert "duration_ms" in result
 
     def test_test_provider_ok(self):
-        r = make_router({"gemini": [ok_resp()]})
+        script = {"gemini": [ok_resp()]}
+        r = make_router(script)
         result = r.test_provider("gemini")
         assert result["ok"] is True
         assert result["model"] == "gemini-test"
         assert result["tokens_in"] == 5
+        # O teste de conexão não deve herdar o schema do pipeline
+        inner = r.resolve("gemini").cls()
+        assert inner.last_kwargs.get("response_schema") is None
+
+    def test_test_provider_requires_ok_true(self):
+        """Resposta JSON válida sem {"ok": true} não é um teste aprovado."""
+        r = make_router({"gemini": [ok_resp('{"status": "ok"}')]})
+        result = r.test_provider("gemini")
+        assert result["ok"] is False
+        assert '{"ok": true}' in result["error"]
+
+    def test_test_provider_ok_false_rejected(self):
+        r = make_router({"gemini": [ok_resp('{"ok": false}')]})
+        result = r.test_provider("gemini")
+        assert result["ok"] is False
+
+    def test_generate_does_not_override_response_schema(self):
+        """Chamada normal do pipeline continua usando o schema padrão."""
+        script = {"gemini": [ok_resp('{"norma": "X"}')]}
+        r = make_router(script)
+        r.generate("s", "u", allow_fallback=False)
+        inner = r.resolve("gemini").cls()
+        assert "response_schema" not in inner.last_kwargs
 
 
 # ── 3-4. Fallback e habilitado ─────────────────────────────────────

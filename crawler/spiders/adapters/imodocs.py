@@ -2,19 +2,50 @@
 
 from __future__ import annotations
 
+import contextlib
+import json
+import os
 import re
-import tempfile
+import stat
+import time
 from pathlib import Path
 from urllib.parse import urljoin
 
 from bs4 import BeautifulSoup
 from core.config import load_env, logger
 
+from crawler.auth_session import (
+    AuthenticationRequiredError,
+    Cookie,
+    get_session,
+    register_session,
+)
 from crawler.spiders.base import BaseSpider, Item
 
 DEFAULT_STORAGE_STATE = "data/imodocs_state.json"
 
 _CAPTCHA_MARKERS = ("cf-turnstile-response", "cf-chl-widget", "turnstile-container")
+
+
+def _cookies_from_state_file(path: Path) -> list[dict]:
+    """Lê cookies do storage_state do Playwright (sem logar valores)."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    raw = data.get("cookies") if isinstance(data, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [c for c in raw if isinstance(c, dict)]
+
+
+def _has_valid_cookie(cookies: list[dict]) -> bool:
+    now = time.time()
+    for raw in cookies:
+        cookie = Cookie.from_dict(raw)
+        if cookie is not None and not cookie.is_expired(now):
+            return True
+    return False
 
 
 def _is_captcha_page(html: str) -> bool:
@@ -71,7 +102,9 @@ class ImodocsAdapter(BaseSpider):
                     logger.warning("IMODOCS: sessão de %s expirou; refazendo login", state_path)
                 await self._login(page, login_url, user, password, auth)
                 await self._save_state(page, state_path)
-            return await self._collect(page)
+            items = await self._collect(page)
+            await self._register_http_session(page, auth, state_path, login_url, user, password)
+            return items
 
     async def _session_alive(self, page) -> bool:
         """Confere se a sessão salva ainda abre o portal autenticado."""
@@ -96,9 +129,95 @@ class ImodocsAdapter(BaseSpider):
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             await page.context.storage_state(path=str(path))
+            # Best-effort: restringe leitura/escrita ao dono (POSIX; no Windows
+            # o chmod ignora bits extras, mas não quebra).
+            with contextlib.suppress(OSError):
+                os.chmod(path, stat.S_IRUSR | stat.S_IWUSR)
             logger.info("IMODOCS: sessão salva em %s", path)
         except Exception as exc:
             logger.warning("IMODOCS: não foi possível salvar a sessão: %s", exc)
+
+    def _make_session_refresh(
+        self,
+        auth: dict,
+        state_path: Path,
+        login_url: str,
+        user: str,
+        password: str,
+    ):
+        """Callback de renovação usado pelo downloader quando cookies expiram."""
+
+        async def _refresh() -> list[dict]:
+            # 1) O usuário pode ter renovado a sessão manualmente pelo helper.
+            # Só aceita se os cookies do arquivo mudaram em relação à sessão
+            # atual — senão seriam os mesmos cookies já rejeitados pelo portal.
+            if state_path.exists():
+                file_cookies = _cookies_from_state_file(state_path)
+                current = get_session(self.BASE_URL)
+                current_pairs = (
+                    {(c.name, c.value) for c in current.cookies} if current is not None else set()
+                )
+                file_pairs = {
+                    (str(c.get("name")), str(c.get("value")))
+                    for c in file_cookies
+                    if c.get("name") is not None
+                }
+                if _has_valid_cookie(file_cookies) and file_pairs != current_pairs:
+                    logger.info("IMODOCS: cookies recarregados de %s", state_path)
+                    return file_cookies
+
+            # 2) Tenta revalidar/refazer login no browser (pode esbarrar no CAPTCHA).
+            from core.browser import get_browser
+
+            async with get_browser(
+                storage_state=state_path if state_path.exists() else None
+            ) as page:
+                if not await self._session_alive(page):
+                    logger.info("IMODOCS: sessão expirada; tentando novo login")
+                    await self._login(page, login_url, user, password, auth)
+                    await self._save_state(page, state_path)
+                cookies = await page.context.cookies()
+                if not cookies:
+                    raise AuthenticationRequiredError(
+                        "Sessão IMODOCS expirada e sem cookies após novo login. "
+                        "Rode scripts/imodocs_login.py."
+                    )
+                return cookies
+
+        return _refresh
+
+    async def _register_http_session(
+        self,
+        page,
+        auth: dict,
+        state_path: Path,
+        login_url: str,
+        user: str,
+        password: str,
+    ) -> None:
+        """Compartilha cookies/headers da sessão com o downloader HTTPX.
+
+        Os cookies ficam somente em memória (``auth_session``), indexados pelo
+        domínio do portal; nunca são logados.
+        """
+        cookies: list[dict] = []
+        try:
+            cookies = await page.context.cookies()
+        except Exception:
+            cookies = []
+        if not cookies:
+            cookies = _cookies_from_state_file(state_path)
+        if not cookies:
+            logger.warning("IMODOCS: nenhum cookie de sessão disponível para downloads")
+            return
+        raw_headers = auth.get("headers")
+        headers = raw_headers if isinstance(raw_headers, dict) else {}
+        register_session(
+            self.BASE_URL,
+            cookies,
+            headers=headers,
+            refresh=self._make_session_refresh(auth, state_path, login_url, user, password),
+        )
 
     async def _login(self, page, login_url: str, user: str, password: str, auth: dict) -> None:
         """Login automatizado (bloqueado por CAPTCHA em muitos casos)."""
@@ -136,16 +255,8 @@ class ImodocsAdapter(BaseSpider):
                     continue
 
             if not username_filled:
-                # Debug: dump page content to understand what's happening
-                html = await page.content()
                 title = await page.title()
-                logger.warning(f"Username não encontrado. Page title: {title}. URL: {page.url}")
-                # Save debug HTML for inspection
-                with tempfile.NamedTemporaryFile(
-                    mode="w", suffix=".html", delete=False, encoding="utf-8"
-                ) as f:
-                    f.write(html)
-                    logger.warning(f"Debug HTML salvo em: {f.name}")
+                logger.warning("Username não encontrado. Page title: %s. URL: %s", title, page.url)
                 raise RuntimeError(
                     "Campo de username não encontrado no IMODOCS "
                     f"(título: {title!r}, URL: {page.url}). "
@@ -268,15 +379,9 @@ class ImodocsAdapter(BaseSpider):
                     pass
 
             if not password_filled:
-                # Debug: dump page content
                 html = await page.content()
                 title = await page.title()
-                logger.warning(f"Password não encontrado. Page title: {title}. URL: {page.url}")
-                with tempfile.NamedTemporaryFile(
-                    mode="w", suffix=".html", delete=False, encoding="utf-8"
-                ) as f:
-                    f.write(html)
-                    logger.warning(f"Debug HTML salvo em: {f.name}")
+                logger.warning("Password não encontrado. Page title: %s. URL: %s", title, page.url)
                 if _is_captcha_page(html):
                     raise RuntimeError(
                         "Login IMODOCS exige CAPTCHA (Cloudflare Turnstile): o "

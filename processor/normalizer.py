@@ -10,6 +10,7 @@ Cada campo inválido vira um "issue" descritivo que:
 from __future__ import annotations
 
 import re
+import unicodedata
 from typing import Any
 
 from .schema import Assunto, RegulatoryAnalysis
@@ -22,6 +23,34 @@ ENUM_ALIASES: dict[str, dict[str, str]] = {
     "status": {"r": "R", "n": "N", "revisão": "R", "revisao": "R", "novo": "N", "nova": "N"},
     "assunto": {e.value.lower(): e.value for e in Assunto},
 }
+
+# Rótulos por extenso do assunto (prompt.yaml). Servem para entender respostas como
+# "Construção naval" ou "Convenções gerais da IMO" sem confundir com siglas de 3
+# letras dentro de outras palavras ("nav" em "naval", "con" em "convenções").
+ASSUNTO_LABELS: dict[str, str] = {
+    "construcao naval": "CON",
+    "combate a incendio": "INC",
+    "meio ambiente": "AMB",
+    "comunicacao": "COM",
+    "navegacao": "NAV",
+    "seguranca": "SEG",
+    "tripulacao": "TRI",
+    "certificacao": "TRI",
+    "convencoes": "IMO",
+    "naufragio": "NAU",
+    "salvamento": "NAU",
+    "incendio": "INC",
+    "construcao": "CON",
+    "ambiente": "AMB",
+    "radio": "COM",
+}
+
+
+def _fold(text: str) -> str:
+    """Minúsculas e sem acentos, para comparar rótulos."""
+    nfd = unicodedata.normalize("NFD", text.lower())
+    return "".join(c for c in nfd if not unicodedata.combining(c))
+
 
 DATE_FIELDS = ("data_publicacao", "entrada_em_vigor")
 
@@ -53,9 +82,16 @@ def _coerce_enum(field: str, value: Any) -> tuple[str | None, ValidationIssue | 
     if m and m.group(1).lower() in aliases:
         return aliases[m.group(1).lower()], None
     # 3) apelidos dentro da string ("Revisão geral do guideline" → R)
-    for alias, code in aliases.items():
-        if len(alias) > 2 and alias in low:
-            return code, None
+    if field == "assunto":
+        # Siglas de 3 letras NÃO valem como trecho de palavra; usa rótulos inteiros
+        folded = _fold(raw)
+        for label in sorted(ASSUNTO_LABELS, key=len, reverse=True):
+            if re.search(rf"\b{label}\b", folded):
+                return ASSUNTO_LABELS[label], None
+    else:
+        for alias, code in aliases.items():
+            if len(alias) > 2 and alias in low:
+                return code, None
     valid = sorted(set(aliases.values()))
     return None, ValidationIssue(field, value, f"valor fora de {valid}")
 

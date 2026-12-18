@@ -221,12 +221,14 @@ class RateLimiter:
 
     def __init__(
         self,
-        requests_per_minute: int = 60,
-        requests_per_hour: int = 1000,
+        requests_per_minute: int | None = None,
+        requests_per_hour: int | None = None,
         trusted_proxies: set[str] | None = None,
     ):
-        self.rpm = requests_per_minute
-        self.rph = requests_per_hour
+        # Allow override via env vars (useful for tests)
+        import os
+        self.rpm = requests_per_minute or int(os.getenv("RATE_LIMIT_RPM", "60"))
+        self.rph = requests_per_hour or int(os.getenv("RATE_LIMIT_RPH", "1000"))
         self._minute_windows: dict[str, list[float]] = defaultdict(list)
         self._hour_windows: dict[str, list[float]] = defaultdict(list)
         if trusted_proxies is None:
@@ -287,6 +289,11 @@ class RateLimiter:
 
     def check(self, request: Request) -> None:
         """Check rate limit. Raises 429 if exceeded."""
+        # Allow disabling rate limiting via env var (for tests)
+        import os
+        if os.getenv("RATE_LIMIT_DISABLED", "").lower() in {"1", "true", "yes"}:
+            return
+
         client = self._client_id(request)
         now = time.time()
 

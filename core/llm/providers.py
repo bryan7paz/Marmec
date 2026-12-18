@@ -15,7 +15,8 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from typing import Any
+from enum import Enum
+from typing import Any, get_args
 
 from .errors import (
     EmptyResponseError,
@@ -25,6 +26,10 @@ from .errors import (
 )
 
 DEFAULT_TIMEOUT = 120.0
+
+# Sentinela: usa o schema do pipeline (RegulatoryAnalysis). ``None`` desativa o
+# schema (teste de conexão do provedor, que espera apenas {"ok": true}).
+_DEFAULT_RESPONSE_SCHEMA: Any = object()
 
 
 @dataclass
@@ -78,10 +83,20 @@ class BaseProvider:
         api_key: str,
         base_url: str = "",
         timeout: float = DEFAULT_TIMEOUT,
+        *,
+        response_schema: Any = _DEFAULT_RESPONSE_SCHEMA,
     ) -> LLMResponse:
         """Executa a chamada. Erros sempre tipados (LLMError)."""
         try:
-            return self.invoke(system_prompt, user_prompt, model, api_key, base_url, timeout)
+            return self.invoke(
+                system_prompt,
+                user_prompt,
+                model,
+                api_key,
+                base_url,
+                timeout,
+                response_schema=response_schema,
+            )
         except Exception as exc:
             raise classify_exception(exc, provider=self.id, model=model) from exc
 
@@ -93,6 +108,8 @@ class BaseProvider:
         api_key: str,
         base_url: str,
         timeout: float,
+        *,
+        response_schema: Any = _DEFAULT_RESPONSE_SCHEMA,
     ) -> LLMResponse:
         raise NotImplementedError
 
@@ -111,6 +128,45 @@ def structured_response_schema() -> type | None:
     return RegulatoryAnalysis
 
 
+def structured_contract_text() -> str:
+    """Contrato textual do JSON (campos + valores permitidos) gerado do schema.
+
+    O modo ``json_object`` da API OpenAI-compatível não impõe schema; repetir o
+    contrato no prompt de sistema garante o mesmo alinhamento do Gemini.
+    """
+    try:
+        from processor.schema import RegulatoryAnalysis
+    except ImportError:  # pragma: no cover - defensivo
+        return ""
+
+    lines = [
+        "Formato de saída obrigatório: responda SOMENTE com um objeto JSON válido, "
+        "com exatamente estas chaves:"
+    ]
+    for name, model_field in RegulatoryAnalysis.model_fields.items():
+        enum_cls = next(
+            (
+                arg
+                for arg in get_args(model_field.annotation)
+                if isinstance(arg, type) and issubclass(arg, Enum)
+            ),
+            None,
+        )
+        if (
+            enum_cls is None
+            and isinstance(model_field.annotation, type)
+            and issubclass(model_field.annotation, Enum)
+        ):
+            enum_cls = model_field.annotation
+        desc = f" — {model_field.description}" if model_field.description else ""
+        if enum_cls is not None:
+            allowed = ", ".join(str(e.value) for e in enum_cls)
+            lines.append(f"- {name}: use APENAS um destes valores: {allowed}{desc}")
+        else:
+            lines.append(f"- {name}: string ou null{desc}")
+    return "\n".join(lines)
+
+
 class GeminiProvider(BaseProvider):
     """Google Gemini via SDK google-genai (sucessor do google-generativeai)."""
 
@@ -127,12 +183,19 @@ class GeminiProvider(BaseProvider):
         api_key: str,
         base_url: str = "",
         timeout: float = DEFAULT_TIMEOUT,
+        *,
+        response_schema: Any = _DEFAULT_RESPONSE_SCHEMA,
     ) -> LLMResponse:
         import importlib
         import sys
         import time
 
         start = time.perf_counter()
+        schema = (
+            structured_response_schema()
+            if response_schema is _DEFAULT_RESPONSE_SCHEMA
+            else response_schema
+        )
 
         # Import robusto: contorna conflito de namespace entre "google"
         # (google-auth/api-core) e o submódulo "google.genai" (google-genai).
@@ -157,7 +220,7 @@ class GeminiProvider(BaseProvider):
                 system_instruction=system_prompt,
                 temperature=0.0,
                 response_mime_type="application/json",
-                response_schema=structured_response_schema(),
+                response_schema=schema,
                 http_options=types.HttpOptions(timeout=int(timeout * 1000)),
             ),
         )
@@ -208,12 +271,21 @@ class OpenAICompatProvider(BaseProvider):
         api_key: str,
         base_url: str = "",
         timeout: float = DEFAULT_TIMEOUT,
+        *,
+        response_schema: Any = _DEFAULT_RESPONSE_SCHEMA,
     ) -> LLMResponse:
         import time
 
         from openai import APIStatusError, OpenAI
 
         start = time.perf_counter()
+        # json_object não impõe schema: inclui o contrato do pipeline no system
+        # prompt (exceto no teste de conexão, que espera apenas {"ok": true}).
+        effective_system = system_prompt
+        if response_schema is not None:
+            contract = structured_contract_text()
+            if contract:
+                effective_system = f"{system_prompt}\n\n{contract}"
         client = OpenAI(
             api_key=api_key,
             base_url=base_url or self.default_base_url or None,
@@ -227,7 +299,7 @@ class OpenAICompatProvider(BaseProvider):
                 temperature=0.0,
                 response_format={"type": "json_object"},
                 messages=[
-                    {"role": "system", "content": system_prompt},
+                    {"role": "system", "content": effective_system},
                     {"role": "user", "content": user_prompt},
                 ],
             )
