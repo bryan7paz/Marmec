@@ -14,11 +14,18 @@ if str(ROOT) not in sys.path:
 
 
 def pytest_configure(config):
-    """Disable rate limiting when running e2e tests (by path or marker)."""
-    # Check if any test path contains "e2e" (e.g., `pytest tests/e2e/`)
-    # or if marker expression explicitly includes e2e
-    paths = getattr(config.option, "file_or_dir", [])
-    e2e_by_path = any("e2e" in str(p) for p in paths)
+    """Also check at configure time for marker-only runs."""
+    markexpr = getattr(config.option, "markexpr", "") or ""
+    if "e2e" in markexpr and "not e2e" not in markexpr:
+        import os
+
+        os.environ["RATE_LIMIT_DISABLED"] = "true"
+
+
+def pytest_collection_modifyitems(config, items):
+    """Disable rate limiting when e2e tests are collected (by path or marker)."""
+    # Check if any test is in e2e directory or has e2e marker
+    e2e_by_path = any("e2e" in str(item.fspath) for item in items)
 
     markexpr = getattr(config.option, "markexpr", "") or ""
     e2e_by_marker = "e2e" in markexpr and "not e2e" not in markexpr
