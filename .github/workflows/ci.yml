@@ -86,6 +86,7 @@ jobs:
           python -m pytest tests/e2e/ -v --tb=short -m e2e
         env:
           DATABASE_URL: "sqlite:///./test_e2e.db"
+          RATE_LIMIT_DISABLED: "true"
 
   security:
     runs-on: ubuntu-latest

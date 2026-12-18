@@ -1,4 +1,11 @@
-"""Shared E2E test fixtures."""
+"""Shared E2E test fixtures.
+
+Os testes E2E conversam com um servidor uvicorn já em execução (BASE_URL).
+O rate limit desse servidor deve ser desativado no processo do servidor, por
+exemplo: ``RATE_LIMIT_DISABLED=true uvicorn api.main:app``. Alterar
+``os.environ`` dentro do pytest não afeta outro processo, então nenhum hook
+aqui tenta fazer isso — era o que quebrava os testes unitários de rate limit.
+"""
 
 from __future__ import annotations
 
@@ -11,29 +18,6 @@ import pytest
 ROOT = Path(__file__).resolve().parent.parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
-
-
-def pytest_configure(config):
-    """Also check at configure time for marker-only runs."""
-    markexpr = getattr(config.option, "markexpr", "") or ""
-    if "e2e" in markexpr and "not e2e" not in markexpr:
-        import os
-
-        os.environ["RATE_LIMIT_DISABLED"] = "true"
-
-
-def pytest_collection_modifyitems(config, items):
-    """Disable rate limiting when e2e tests are collected (by path or marker)."""
-    # Check if any test is in e2e directory or has e2e marker
-    e2e_by_path = any("e2e" in str(item.fspath) for item in items)
-
-    markexpr = getattr(config.option, "markexpr", "") or ""
-    e2e_by_marker = "e2e" in markexpr and "not e2e" not in markexpr
-
-    if e2e_by_path or e2e_by_marker:
-        import os
-
-        os.environ["RATE_LIMIT_DISABLED"] = "true"
 
 
 @pytest.fixture(scope="session")
