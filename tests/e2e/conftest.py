@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
-# Disable rate limiting for tests BEFORE any app imports
-import os
 import sys
 from pathlib import Path
 
 import pytest
 
-os.environ["RATE_LIMIT_DISABLED"] = "true"
-
 # Ensure project root is on sys.path
 ROOT = Path(__file__).resolve().parent.parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+def pytest_configure(config):
+    """Disable rate limiting only when e2e tests are actually requested via marker."""
+    # Check marker expression from command line (-m flag)
+    markexpr = getattr(config.option, "markexpr", "") or ""
+    # If markexpr explicitly includes e2e (or doesn't exclude it), enable
+    # If it explicitly excludes e2e (like "not e2e"), don't enable
+    if "e2e" in markexpr and "not e2e" not in markexpr:
+        import os
+        os.environ["RATE_LIMIT_DISABLED"] = "true"
 
 
 @pytest.fixture(scope="session")
