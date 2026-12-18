@@ -19,12 +19,13 @@ def pytest_configure(config):
     # or if marker expression explicitly includes e2e
     paths = getattr(config.option, "file_or_dir", [])
     e2e_by_path = any("e2e" in str(p) for p in paths)
-    
+
     markexpr = getattr(config.option, "markexpr", "") or ""
     e2e_by_marker = "e2e" in markexpr and "not e2e" not in markexpr
-    
+
     if e2e_by_path or e2e_by_marker:
         import os
+
         os.environ["RATE_LIMIT_DISABLED"] = "true"
 
 
