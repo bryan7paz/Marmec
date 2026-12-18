@@ -162,14 +162,16 @@ class TestDownloaderGuards:
             "https://public.example/a.pdf": _FakeStreamResponse(
                 302, {"location": "https://cdn.example/b.pdf"}
             ),
-            "https://cdn.example/b.pdf": _FakeStreamResponse(200, chunks=[b"%PDF", b"-1.4"]),
+            "https://cdn.example/b.pdf": _FakeStreamResponse(
+                200, chunks=[b"%PDF-1.4\n", b"%%EOF\n"]
+            ),
         }
         monkeypatch.setattr(
             httpx, "AsyncClient", lambda **kw: _FakeAsyncClient(responses, requested)
         )
 
         data = asyncio.run(_download_file("https://public.example/a.pdf"))
-        assert data == b"%PDF-1.4"
+        assert data == b"%PDF-1.4\n%%EOF\n"
         assert requested == ["https://public.example/a.pdf", "https://cdn.example/b.pdf"]
 
     def test_download_size_limit_enforced(self, monkeypatch):

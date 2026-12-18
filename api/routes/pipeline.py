@@ -297,7 +297,7 @@ def pipeline_status():
     queue_path = Path(__file__).resolve().parent.parent.parent / "data" / "queue.jsonl"
     queue_size = 0
     if queue_path.exists():
-        with open(queue_path) as f:
+        with open(queue_path, encoding="utf-8") as f:
             queue_size = sum(1 for line in f if line.strip())
 
     snap = pipeline_state.snapshot()

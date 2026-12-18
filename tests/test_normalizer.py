@@ -130,3 +130,29 @@ class TestValidateSchema:
         ok, issues = validate_schema({"norma": "X", "status": "ZZZ"})
         assert ok is False
         assert issues[0].field == "status"
+
+
+class TestAssuntoPorExtenso:
+    """O LLM às vezes devolve o nome do assunto em vez da sigla."""
+
+    def test_nomes_por_extenso(self):
+        casos = {
+            "Construção naval": "CON",
+            "Convenções gerais da IMO": "IMO",
+            "Combate a incêndio": "INC",
+            "Comunicação / Rádio": "COM",
+            "Navegação": "NAV",
+            "Tripulação / Certificação": "TRI",
+            "Meio ambiente": "AMB",
+            "Naufrágio / Salvamento": "NAU",
+            "Segurança": "SEG",
+        }
+        for texto, sigla in casos.items():
+            r, issues = normalize({"norma": "X", "assunto": texto})
+            assert r.assunto == sigla, texto
+            assert not issues
+
+    def test_sigla_dentro_de_palavra_nao_vale(self):
+        r, issues = normalize({"norma": "X", "assunto": "Convenção qualquer"})
+        assert r.assunto is None
+        assert issues

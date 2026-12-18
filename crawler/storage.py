@@ -87,7 +87,10 @@ def enqueue(item: dict[str, Any], content: bytes) -> dict[str, Any]:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     url = item.get("url", "")
-    ext = ".pdf" if url.lower().endswith(".pdf") else ".html"
+    # PDF é detectado pelo conteúdo (%PDF-), não pela extensão da URL: links
+    # sem .pdf (ex.: /document/123) também são salvos com a extensão correta.
+    is_pdf = content.startswith(b"%PDF-")
+    ext = ".pdf" if is_pdf else ".html"
     stem = sanitize_filename(item.get("title", ""), url, ext)[: -len(ext)]
     filename = f"{stem} [{sha[:8]}]{ext}"
     (out_dir / filename).write_bytes(content)
@@ -110,7 +113,7 @@ def enqueue(item: dict[str, Any], content: bytes) -> dict[str, Any]:
         **item,
         "sha256": sha,
         "local_path": str(out_dir / filename),
-        "content_type": "pdf" if ext == ".pdf" else "html",
+        "content_type": "pdf" if is_pdf else "html",
     }
     with queue_path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")

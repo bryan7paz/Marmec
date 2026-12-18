@@ -28,6 +28,10 @@ QUEUE_PATH = Path(__file__).resolve().parent.parent / "data" / "queue.jsonl"
 # extraem quase nada — descartar antes de gastar cota)
 MIN_TEXT_CHARS = 200
 
+# Texto máximo enviado ao LLM (truncar documentos longos para evitar timeout)
+# 8000 chars ~ 2000 tokens, bem dentro do limite de context window
+MAX_TEXT_CHARS = 8000
+
 MAX_REPAIR_CALLS = 1
 
 
@@ -46,6 +50,9 @@ def process_record(record: dict[str, Any]) -> dict[str, Any]:
         raise DocumentoIgnoradoError(
             f"texto extraído muito curto ({len(text.strip())} chars) — página sem conteúdo"
         )
+    # Truncar texto longo para evitar timeout no LLM
+    if len(text) > MAX_TEXT_CHARS:
+        text = text[:MAX_TEXT_CHARS] + "\n\n[...truncado...]"
     system_prompt, user_prompt = build_prompt(text)
 
     # 1ª chamada

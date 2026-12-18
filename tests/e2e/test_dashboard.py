@@ -84,7 +84,8 @@ class TestDashboard:
         page = page_context.new_page()
         try:
             page.goto(base_url, wait_until="domcontentloaded")
-            page.click("text=Configurações")
+            # Use onclick attribute instead of text to avoid encoding issues
+            page.click("a[onclick*=\"showSection('settings')\"]")
             page.wait_for_timeout(500)
             content = page.content()
             assert "Configurações" in content or "Chaves" in content

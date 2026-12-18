@@ -1,6 +1,7 @@
 active: gemini
 backoff_base: 2.0
 fallback_chain:
+- gemini
 - nvidia
 - openai_compat
 max_retries: 3
