@@ -158,7 +158,7 @@ def process_queue(
 
 def _compact_queue(processed_hashes: list[str]) -> None:
     """Remove processed entries from queue.jsonl."""
-    with open(QUEUE_PATH) as f:
+    with open(QUEUE_PATH, encoding="utf-8") as f:
         all_lines = [line.strip() for line in f if line.strip()]
 
     remaining = []
@@ -167,7 +167,7 @@ def _compact_queue(processed_hashes: list[str]) -> None:
         if entry.get("sha256", "") not in processed_hashes:
             remaining.append(line)
 
-    with open(QUEUE_PATH, "w") as f:
+    with open(QUEUE_PATH, "w", encoding="utf-8") as f:
         for line in remaining:
             f.write(line + "\n")
 

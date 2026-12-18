@@ -7,6 +7,10 @@ from pathlib import Path
 
 import pytest
 
+# Disable rate limiting for tests BEFORE any app imports
+import os
+os.environ["RATE_LIMIT_DISABLED"] = "true"
+
 # Ensure project root is on sys.path
 ROOT = Path(__file__).resolve().parent.parent.parent
 if str(ROOT) not in sys.path:
