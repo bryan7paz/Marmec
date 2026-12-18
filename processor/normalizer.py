@@ -100,10 +100,7 @@ def normalize(raw: dict[str, Any]) -> tuple[RegulatoryAnalysis, list[ValidationI
         # Listas viram texto (ex.: o LLM devolve itens como array em vez de string)
         if isinstance(value, list) and field_name not in ENUM_FIELDS:
             value = (
-                "; ".join(
-                    str(v).strip() for v in value if v is not None and str(v).strip()
-                )
-                or None
+                "; ".join(str(v).strip() for v in value if v is not None and str(v).strip()) or None
             )
 
         if field_name in ENUM_FIELDS:
